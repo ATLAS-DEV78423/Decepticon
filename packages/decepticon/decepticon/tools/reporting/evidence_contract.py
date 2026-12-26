@@ -18,7 +18,7 @@ from typing import Any
 
 import yaml
 
-_EVIDENCE_ROOTS = ("findings/evidence/", "recon/evidence/", "exploit/evidence/", "evidence/")
+EVIDENCE_ROOTS = ("findings/evidence/", "recon/evidence/", "exploit/evidence/", "evidence/")
 _MAX_DOCUMENT_BYTES = 1024 * 1024
 
 
@@ -53,8 +53,10 @@ def canonical_relative_path(value: object) -> str:
 
 def evidence_path(value: object) -> str:
     path = canonical_relative_path(value)
-    if not path.startswith(_EVIDENCE_ROOTS):
-        raise ValueError("path must be inside an engagement evidence directory")
+    if not path.startswith(EVIDENCE_ROOTS):
+        raise ValueError(
+            f"path must be inside an engagement evidence directory ({', '.join(EVIDENCE_ROOTS)})"
+        )
     return path
 
 
