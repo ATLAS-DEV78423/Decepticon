@@ -277,7 +277,6 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		nvidiaKey              string
 		geminiSessionCookies   string
 		copilotRefreshToken    string
-		grokSessionToken       string
 		perplexitySessionToken string
 		ollamaAPIBase          = defaultOllamaAPIBase
 		ollamaModel            = defaultOllamaModel
@@ -363,7 +362,7 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 						huh.NewOption("OpenRouter API Key — sk-or-...", methodOpenRouterAPI),
 						huh.NewOption("Nvidia NIM API Key — nvapi-...", methodNvidiaAPI),
 						huh.NewOption("Gemini Advanced     — Google One AI Premium subscription (gemini-sub/*)", methodGoogleOAuth),
-						huh.NewOption("SuperGrok           — X Premium+ Grok subscription (grok-sub/*)", methodGrokOAuth),
+						huh.NewOption("SuperGrok           — Grok subscription via `grok login` (grok-sub/*)", methodGrokOAuth),
 						huh.NewOption("GitHub Copilot Pro  — Copilot subscription (copilot/*)", methodCopilotOAuth),
 						huh.NewOption("Perplexity Pro      — Perplexity subscription (pplx-sub/*)", methodPerplexityOAuth),
 						huh.NewOption("AWS Bedrock         — Anthropic models on AWS (bedrock/*)", methodBedrockAPI),
@@ -544,17 +543,12 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 			).Title("2 / 5  ·  Gemini Advanced").
 				WithHideFunc(func() bool { return !contains(methods, methodGoogleOAuth) }),
 
-			// Step 2-oauth-ii: SuperGrok subscription
+			// Step 2-oauth-ii: SuperGrok subscription. Same CLI-file path
+			// as ChatGPT: onboard names `grok login` and writes no secret.
 			huh.NewGroup(
 				huh.NewNote().
 					Title("SuperGrok Subscription").
-					Description("Open grok.com → DevTools → Application →\nCookies → grok.com → copy the value of\n`auth_token`. Or leave blank to use\nGROK_ACCESS_TOKEN / ~/.config/grok/tokens.json."),
-				huh.NewInput().
-					Title("GROK_SESSION_TOKEN").
-					Placeholder("paste auth_token cookie value (leave blank to skip)").
-					EchoMode(huh.EchoModePassword).
-					Value(&grokSessionToken).
-					Validate(optionalNonPlaceholder("GROK_SESSION_TOKEN")),
+					Description("Run `grok login` on the host so\n~/.grok/auth.json exists. The launcher\nmounts that file into LiteLLM."),
 			).Title("2 / 5  ·  SuperGrok").
 				WithHideFunc(func() bool { return !contains(methods, methodGrokOAuth) }),
 
@@ -998,7 +992,6 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 			methodOpenRouterAPI:   &openrouterKey,
 			methodNvidiaAPI:       &nvidiaKey,
 			methodGoogleOAuth:     &geminiSessionCookies,
-			methodGrokOAuth:       &grokSessionToken,
 			methodCopilotOAuth:    &copilotRefreshToken,
 			methodPerplexityOAuth: &perplexitySessionToken,
 			methodGroqAPI:         &groqKey,
@@ -1101,9 +1094,6 @@ func runOnboard(cmd *cobra.Command, args []string) error {
 		}
 		if geminiSessionCookies != "" {
 			values["GEMINI_SESSION_COOKIES"] = geminiSessionCookies
-		}
-		if grokSessionToken != "" {
-			values["GROK_SESSION_TOKEN"] = grokSessionToken
 		}
 		if copilotRefreshToken != "" {
 			values["COPILOT_REFRESH_TOKEN"] = copilotRefreshToken

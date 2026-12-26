@@ -331,6 +331,26 @@ func TestValidateAuth_ChatGPTNativeOAuth(t *testing.T) {
 	})
 }
 
+func TestValidateAuth_GrokCLIAuth(t *testing.T) {
+	t.Run("cli auth.json satisfies", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		dir := filepath.Join(home, ".grok")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"tok"}}`
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := map[string]string{"DECEPTICON_AUTH_GROK": "true", "DECEPTICON_MODEL_PROFILE": "max"}
+		if err := ValidateAuth(env); err != nil {
+			t.Errorf("expected Grok CLI auth.json to satisfy SuperGrok: %v", err)
+		}
+	})
+}
+
 // TestValidateAuth_OllamaLocal covers issue #106: the user picks
 // ollama_local and sets OLLAMA_API_BASE, no API key needed. The
 // previous gate rejected this because it only checked API-key columns.

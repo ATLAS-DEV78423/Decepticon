@@ -32,6 +32,7 @@ services:
       - ./config/litellm_compose_start.py:/app/litellm_compose_start.py:ro
       - ${CLAUDE_CREDENTIALS_VOLUME:-/dev/null}:/run/decepticon/claude.credentials.json:ro
       - ${CODEX_AUTH_VOLUME:-/dev/null}:/run/decepticon/codex.auth.json:ro
+      - ${GROK_AUTH_VOLUME:-/dev/null}:/run/decepticon/grok.auth.json:ro
     entrypoint: ["python", "/app/litellm_compose_start.py"]
     command: ["--config", "/app/config.yaml", "--port", "4000"]
     ports:
@@ -44,6 +45,7 @@ services:
       - LITELLM_SALT_KEY=${LITELLM_SALT_KEY:?LITELLM_SALT_KEY is required - set it in .env (decepticon onboard generates installation secrets)}
       - CLAUDE_CODE_CREDENTIALS_PATH=/run/decepticon/claude.credentials.json
       - CODEX_AUTH_PATH=/run/decepticon/codex.auth.json
+      - GROK_AUTH_PATH=/run/decepticon/grok.auth.json
       - HOME=/tmp/decepticon-home
       - DECEPTICON_LITELLM_USER=${DECEPTICON_LITELLM_USER:-10001:10001}
       - DATABASE_URL=postgresql://decepticon:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required - set it in .env (decepticon onboard generates installation secrets)}@postgres:5432/litellm

@@ -171,10 +171,10 @@ export function isConfiguredModel(id: string, env: Environment): boolean {
     has(env, flag) && categoryState(env, tokenNames) !== "placeholder";
   if (id.startsWith("auth/claude-")) return oauth("DECEPTICON_AUTH_CLAUDE_CODE", ["ANTHROPIC_OAUTH_TOKEN"]);
   if (id.startsWith("auth/gpt-")) return has(env, "DECEPTICON_AUTH_CHATGPT");
+  if (id.startsWith("grok-sub/")) return has(env, "DECEPTICON_AUTH_GROK");
   for (const [prefix, flag, tokenNames] of [
     ["gemini-sub/", "DECEPTICON_AUTH_GEMINI", ["GEMINI_ACCESS_TOKEN", "GEMINI_SESSION_COOKIES"]],
     ["copilot/", "DECEPTICON_AUTH_COPILOT", ["COPILOT_ACCESS_TOKEN", "COPILOT_REFRESH_TOKEN"]],
-    ["grok-sub/", "DECEPTICON_AUTH_GROK", ["GROK_ACCESS_TOKEN", "GROK_SESSION_TOKEN"]],
     ["pplx-sub/", "DECEPTICON_AUTH_PERPLEXITY", ["PERPLEXITY_ACCESS_TOKEN", "PERPLEXITY_SESSION_TOKEN"]],
   ] as const) if (id.startsWith(prefix)) return oauth(flag, tokenNames);
   if (id.startsWith("bedrock/")) return has(env, "AWS_PROFILE") || (has(env, "AWS_ACCESS_KEY_ID") && has(env, "AWS_SECRET_ACCESS_KEY"));

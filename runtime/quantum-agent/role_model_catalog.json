@@ -283,6 +283,10 @@
       "prefixes": [],
       "oauth_paths": [
         [
+          "GROK_AUTH_PATH",
+          "~/.grok/auth.json"
+        ],
+        [
           "GROK_TOKENS_PATH",
           "~/.config/grok/tokens.json"
         ]
