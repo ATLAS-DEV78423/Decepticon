@@ -709,9 +709,7 @@ class TestGrokCLISubscription:
         grok.get_grok_access_token(force_refresh=True)
         assert sent == ["r1", "r2"]
 
-    def test_intervening_get_keeps_the_rotated_refresh_token(
-        self, tmp_path, monkeypatch
-    ) -> None:
+    def test_intervening_get_keeps_the_rotated_refresh_token(self, tmp_path, monkeypatch) -> None:
         self._expired_store(tmp_path, monkeypatch)
         sent: list[str] = []
         issued = {"n": 1}
