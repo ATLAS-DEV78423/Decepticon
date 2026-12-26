@@ -185,8 +185,12 @@ def _refresh_cli_session(
     store = dict(store)
     store[scope] = updated
     try:
-        write_json_atomic(_grok_auth_path(), store)
-        _cli_auth_cache.replace(store)
+        if write_json_atomic(_grok_auth_path(), store):
+            _cli_auth_cache.replace(store)
+        else:
+            _log.info(
+                "Grok CLI credential mount is read-only; using the refreshed session in memory"
+            )
     except OSError:
         _log.info("Grok CLI credential mount is read-only; using the refreshed session in memory")
     _refreshed_cli = updated
