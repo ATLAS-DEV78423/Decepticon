@@ -131,7 +131,9 @@ def _cli_session_expired(entry: dict[str, Any]) -> bool:
     return False
 
 
-def _refresh_cli_session(store: dict[str, Any], scope: str, entry: dict[str, Any]) -> dict[str, Any]:
+def _refresh_cli_session(
+    store: dict[str, Any], scope: str, entry: dict[str, Any]
+) -> dict[str, Any]:
     global _refreshed_cli
     refresh_token = entry.get("refresh_token")
     if not isinstance(refresh_token, str) or not refresh_token:
