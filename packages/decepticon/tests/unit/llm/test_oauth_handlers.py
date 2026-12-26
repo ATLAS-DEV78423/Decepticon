@@ -693,6 +693,7 @@ class TestGrokCLISubscription:
         # Stands in for the read-only mount.
         monkeypatch.setattr(grok, "write_json_atomic", lambda *_args: False)
         monkeypatch.setattr(grok, "_refreshed_cli", None)
+        monkeypatch.setattr(grok, "_refreshed_from", None)
         grok._cli_auth_cache.invalidate()
 
     def test_forced_refresh_uses_the_rotated_token(self, tmp_path, monkeypatch) -> None:
@@ -704,6 +705,25 @@ class TestGrokCLISubscription:
             return {"access_token": "new", "refresh_token": "r2", "expires_in": 3600}
 
         monkeypatch.setattr(grok, "oauth_refresh_request", fake_refresh)
+        grok.get_grok_access_token()
+        grok.get_grok_access_token(force_refresh=True)
+        assert sent == ["r1", "r2"]
+
+    def test_intervening_get_keeps_the_rotated_refresh_token(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        self._expired_store(tmp_path, monkeypatch)
+        sent: list[str] = []
+        issued = {"n": 1}
+
+        def fake_refresh(_url: str, payload: dict[str, str], **_kwargs: Any) -> dict[str, Any]:
+            sent.append(payload["refresh_token"])
+            issued["n"] += 1
+            n = issued["n"]
+            return {"access_token": f"a{n}", "refresh_token": f"r{n}", "expires_in": 3600}
+
+        monkeypatch.setattr(grok, "oauth_refresh_request", fake_refresh)
+        grok.get_grok_access_token()
         grok.get_grok_access_token()
         grok.get_grok_access_token(force_refresh=True)
         assert sent == ["r1", "r2"]
