@@ -12,6 +12,7 @@ Complete installation, authentication, and configuration reference.
   - [API Keys](#api-keys)
   - [Claude Max/Pro Subscription (OAuth)](#claude-maxpro-subscription-oauth)
   - [ChatGPT Pro/Plus Subscription (OAuth)](#chatgpt-proplus-subscription-oauth)
+  - [xAI SuperGrok (OAuth)](#xai-supergrok-oauth)
 - [Supported Providers](#supported-providers)
 - [Model Profiles](#model-profiles)
 - [CLI Reference](#cli-reference)
@@ -646,19 +647,24 @@ Token file: `~/.config/copilot/tokens.json`
 
 ### xAI SuperGrok (OAuth)
 
-Use your X Premium+ subscription for Grok-3 access.
+Use your Grok subscription the same way Decepticon uses ChatGPT and Claude: official CLI login, then the credential file.
 
 **Setup:**
 
-1. Extract `auth_token` cookie from grok.x.ai or x.com
-2. Configure:
+1. Install the Grok CLI and sign in on the host:
+
+```bash
+grok login
+ls ~/.grok/auth.json
+```
+
+2. Enable the subscription:
 
 ```bash
 DECEPTICON_AUTH_GROK=true
-GROK_SESSION_TOKEN=your-x-auth-token
 ```
 
-Token file: `~/.config/grok/tokens.json`
+Or select SuperGrok in `decepticon onboard`. The launcher mounts `~/.grok/auth.json` into the LiteLLM container at `/run/decepticon/grok.auth.json`. Existing installs may still use `GROK_ACCESS_TOKEN`, `GROK_SESSION_TOKEN`, or `~/.config/grok/tokens.json`.
 
 ---
 
@@ -1121,6 +1127,12 @@ The Decepticon `auth/` ChatGPT handler reads the Codex CLI credential
 store at `~/.codex/auth.json`. If the file is missing or the refresh
 token is rejected, run `codex login` on the host and retry. The handler
 picks up the refreshed file automatically (no container restart needed).
+
+**SuperGrok: missing or expired auth**
+
+The Grok handler reads the Grok CLI credential store at `~/.grok/auth.json`.
+If the file is missing or the refresh token is rejected, run `grok login` on
+the host and retry.
 
 **API Key: "401 Unauthorized"**
 

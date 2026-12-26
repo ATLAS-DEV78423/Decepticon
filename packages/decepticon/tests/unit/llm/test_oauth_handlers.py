@@ -659,3 +659,85 @@ class TestCodexReasoningBody:
     def test_env_effort_override(self, monkeypatch) -> None:
         monkeypatch.setenv("DECEPTICON_GPT_EFFORT", "low")
         assert self._body({})["reasoning"] == {"effort": "low"}
+
+
+class TestGrokCLISubscription:
+    def test_cli_store_prefers_subscription_key(self, tmp_path, monkeypatch) -> None:
+        path = tmp_path / "auth.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "xai::api_key": {"key": "api-key-should-be-skipped", "auth_mode": "api_key"},
+                    "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                        "key": "subscription-session",
+                        "refresh_token": "refresh",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    },
+                }
+            )
+        )
+        monkeypatch.setenv("GROK_AUTH_PATH", str(path))
+        monkeypatch.delenv("GROK_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("GROK_SESSION_TOKEN", raising=False)
+        grok._cli_auth_cache.invalidate()
+        grok._refreshed_cli = None
+        assert grok.get_grok_access_token() == "subscription-session"
+
+    def test_proxy_request_uses_cli_headers_and_stream(self, monkeypatch) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_post(url: str, **kwargs: Any) -> Any:
+            captured["url"] = url
+            captured["headers"] = kwargs.get("headers")
+            captured["json"] = kwargs.get("json")
+            return _ParseResp(
+                200,
+                {
+                    "id": "chatcmpl-test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {},
+                },
+            )
+
+        class _ModelResponse:
+            def __init__(self, **kwargs: Any) -> None:
+                self.__dict__.update(kwargs)
+
+        monkeypatch.setattr(grok, "get_grok_access_token", lambda force_refresh=False: "session")
+        monkeypatch.setattr(grok, "_http_post", fake_post)
+        monkeypatch.setattr(grok, "ModelResponse", _ModelResponse)
+        monkeypatch.setattr(
+            grok,
+            "with_retry_on_401",
+            lambda send, **k: send(False),
+        )
+        grok.grok_sub_handler_instance.completion(
+            model="grok-sub/grok-4.3",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="https://api.x.ai",
+        )
+        assert captured["url"] == "https://cli-chat-proxy.grok.com/v1/chat/completions"
+        assert captured["headers"]["X-XAI-Token-Auth"] == "xai-grok-cli"
+        assert captured["headers"]["x-grok-model-override"] == "grok-4.3"
+        assert captured["json"]["stream"] is True
+        assert "api.x.ai" not in captured["url"]
+
+    def test_stream_chunks_assemble_text(self) -> None:
+        payload = grok._completion_from_sse(
+            "\n".join(
+                [
+                    'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Hel"}}]}',
+                    'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}',
+                    "data: [DONE]",
+                ]
+            ),
+            "grok-4.3",
+            200,
+        )
+        assert payload["choices"][0]["message"]["content"] == "Hello"

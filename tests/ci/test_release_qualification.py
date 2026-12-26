@@ -415,6 +415,7 @@ class CandidateRenderTest(unittest.TestCase):
             "DECEPTICON_STACK_NAME": "ambient-stack",
             "CLAUDE_CREDENTIALS_VOLUME": "/ambient/credentials.json",
             "CODEX_AUTH_VOLUME": "/ambient/auth.json",
+            "GROK_AUTH_VOLUME": "/ambient/grok-auth.json",
             "GH_TOKEN": "synthetic-ambient-token",
             "OPENAI_API_KEY": "synthetic-ambient-provider-key",
             "DOCKER_HOST": "tcp://127.0.0.1:1",

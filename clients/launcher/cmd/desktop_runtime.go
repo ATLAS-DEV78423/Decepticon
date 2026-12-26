@@ -92,7 +92,7 @@ func parseDesktopRuntime(serve bool) (*desktopModelRuntime, error) {
 		return nil, fmt.Errorf("select a valid Desktop model before starting the service")
 	}
 	if authFile != "" {
-		if provider != "chatgpt" && provider != "claude_code" {
+		if provider != "chatgpt" && provider != "claude_code" && provider != "grok" {
 			return nil, fmt.Errorf("a native account file requires the selected subscription provider")
 		}
 		info, err := os.Lstat(authFile)
@@ -118,10 +118,13 @@ func parseDesktopRuntime(serve bool) (*desktopModelRuntime, error) {
 		}
 		return &desktopModelRuntime{provider: provider, model: model, ollamaBase: base}, nil
 	}
-	if provider == "chatgpt" || provider == "claude_code" {
+	if provider == "chatgpt" || provider == "claude_code" || provider == "grok" {
 		prefix := "auth/gpt-"
 		if provider == "claude_code" {
 			prefix = "auth/claude-"
+		}
+		if provider == "grok" {
+			prefix = "grok-sub/"
 		}
 		if !strings.HasPrefix(model, prefix) || key != "" {
 			return nil, fmt.Errorf("Desktop subscription requires a matching auth model and no API key")
@@ -148,11 +151,15 @@ func applyDesktopAccountFile(selected *desktopModelRuntime, credentialFallback s
 	}
 	_ = os.Setenv("CODEX_AUTH_VOLUME", credentialFallback)
 	_ = os.Setenv("CLAUDE_CREDENTIALS_VOLUME", credentialFallback)
+	_ = os.Setenv("GROK_AUTH_VOLUME", credentialFallback)
 	if selected.provider == "chatgpt" {
 		_ = os.Setenv("CODEX_AUTH_VOLUME", selected.authFile)
 	}
 	if selected.provider == "claude_code" {
 		_ = os.Setenv("CLAUDE_CREDENTIALS_VOLUME", selected.authFile)
+	}
+	if selected.provider == "grok" {
+		_ = os.Setenv("GROK_AUTH_VOLUME", selected.authFile)
 	}
 }
 
@@ -190,6 +197,9 @@ func writeDesktopRuntimeOverlay(home string, selected *desktopModelRuntime) (str
 	} else if selected.provider == "claude_code" {
 		serviceEnv += "      DECEPTICON_AUTH_CLAUDE_CODE: 'true'\n"
 		serviceEnv += "      DECEPTICON_AUTH_PRIORITY: anthropic_oauth\n"
+	} else if selected.provider == "grok" {
+		serviceEnv += "      DECEPTICON_AUTH_GROK: 'true'\n"
+		serviceEnv += "      DECEPTICON_AUTH_PRIORITY: grok_oauth\n"
 	} else {
 		serviceEnv += "      " + selected.keyEnv + ": ${DECEPTICON_DESKTOP_API_KEY:?Desktop credential missing}\n"
 		if selected.provider == "google" {

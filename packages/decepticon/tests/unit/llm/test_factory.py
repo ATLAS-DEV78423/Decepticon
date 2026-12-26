@@ -126,6 +126,15 @@ class TestOAuthCredentialsPresent:
         monkeypatch.setenv("CODEX_AUTH_PATH", str(good))
         assert _oauth_credentials_present(AuthMethod.OPENAI_OAUTH) is True
 
+    def test_grok_cli_path_via_env_override(self, monkeypatch, tmp_path) -> None:
+        good = tmp_path / "auth.json"
+        good.write_text(
+            '{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {"key": "session"}}'
+        )
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("GROK_AUTH_PATH", str(good))
+        assert _oauth_credentials_present(AuthMethod.GROK_OAUTH) is True
+
 
 class TestOAuthEnvCredentials:
     """B12: env-backed OAuth creds count as configured, not just on-disk files.
