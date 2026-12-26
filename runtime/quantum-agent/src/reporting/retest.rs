@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use quantum_agent_harness::prelude::{Fail, ToolRef, tool_fn};
+use quantum_agent_harness::quantum_agent_llm::tool::ToolRuntime;
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 const UNBOUND: &str = "no engagement workspace is bound to this tool call; the run state carries workspace_path and EngagementContextMiddleware binds it per call";
@@ -375,10 +377,120 @@ pub fn list_finding_retests(workspace: Option<&Path>, finding_id: &str) -> Strin
     }
 }
 
+fn arg_str<'a>(args: &'a Map<String, Value>, key: &str, default: &'a str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn arg_bool(args: &Map<String, Value>, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn bound_workspace(state: &Value) -> Option<&Path> {
+    state
+        .get("workspace_path")
+        .and_then(Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(Path::new)
+}
+
+fn record_finding_retest_tool() -> ToolRef {
+    tool_fn(
+        "record_finding_retest",
+        "Record a reproduced/fixed/inconclusive retest with mandatory controls.\n\n``fixed`` requires a comparable environment and a working negative\ncontrol; ``reproduced`` also requires the control. Original finding\nevidence is never modified, and every retest appends to its history.",
+        json!({
+            "type": "object",
+            "properties": {
+                "finding_id": {"type": "string"},
+                "verdict": {"type": "string"},
+                "summary": {"type": "string"},
+                "evidence": {"type": "string"},
+                "negative_control": {"type": "string", "default": ""},
+                "environment_comparable": {"type": "boolean", "default": false},
+                "evidence_ids": {"type": "string", "default": ""},
+                "preconditions": {"type": "string", "default": ""},
+                "tested_by": {"type": "string", "default": "retester"}
+            },
+            "required": ["finding_id", "verdict", "summary", "evidence"]
+        }),
+        |args, runtime: ToolRuntime| async move {
+            Ok::<_, Fail>(Value::String(record_finding_retest(
+                bound_workspace(&runtime.state),
+                RecordFindingRetest {
+                    finding_id: arg_str(&args, "finding_id", ""),
+                    verdict: arg_str(&args, "verdict", ""),
+                    summary: arg_str(&args, "summary", ""),
+                    evidence: arg_str(&args, "evidence", ""),
+                    negative_control: arg_str(&args, "negative_control", ""),
+                    environment_comparable: arg_bool(&args, "environment_comparable", false),
+                    evidence_ids: arg_str(&args, "evidence_ids", ""),
+                    preconditions: arg_str(&args, "preconditions", ""),
+                    tested_by: arg_str(&args, "tested_by", "retester"),
+                },
+            )))
+        },
+    )
+    .into_ref()
+}
+
+fn get_finding_retest_status_tool() -> ToolRef {
+    tool_fn(
+        "get_finding_retest_status",
+        "Read the latest retest verdict and full history for a finding.",
+        json!({
+            "type": "object",
+            "properties": {
+                "finding_id": {"type": "string"}
+            },
+            "required": ["finding_id"]
+        }),
+        |args, runtime: ToolRuntime| async move {
+            Ok::<_, Fail>(Value::String(get_finding_retest_status(
+                bound_workspace(&runtime.state),
+                arg_str(&args, "finding_id", ""),
+            )))
+        },
+    )
+    .into_ref()
+}
+
+fn list_finding_retests_tool() -> ToolRef {
+    tool_fn(
+        "list_finding_retests",
+        "List retest histories for one finding or every recorded finding.",
+        json!({
+            "type": "object",
+            "properties": {
+                "finding_id": {"type": "string", "default": ""}
+            }
+        }),
+        |args, runtime: ToolRuntime| async move {
+            Ok::<_, Fail>(Value::String(list_finding_retests(
+                bound_workspace(&runtime.state),
+                arg_str(&args, "finding_id", ""),
+            )))
+        },
+    )
+    .into_ref()
+}
+
+pub fn tools() -> Vec<ToolRef> {
+    vec![
+        record_finding_retest_tool(),
+        get_finding_retest_status_tool(),
+        list_finding_retests_tool(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::roles;
+    use crate::{AgentBuild, build_agent};
+    use quantum_agent_harness::prelude::{
+        BackendRef, GenericFakeChatModel, ModelInfo, StateBackend, messages,
+    };
     use std::os::unix::fs::symlink;
+    use std::sync::Arc;
 
     fn parse(raw: &str) -> Value {
         serde_json::from_str(raw).expect("retest json")
@@ -692,5 +804,216 @@ mod tests {
             RecordFindingRetest::new("FIND-001", "inconclusive", "  ", "pair"),
         ));
         assert_eq!(empty_summary["error"], "summary is required");
+    }
+
+    const RETEST_NAMES: [&str; 3] = [
+        "record_finding_retest",
+        "get_finding_retest_status",
+        "list_finding_retests",
+    ];
+
+    fn tool_json(text: &str) -> Value {
+        let trimmed = text.trim();
+        if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+            return value;
+        }
+        let start = trimmed.find('{').expect("retest tool json");
+        let end = trimmed.rfind('}').expect("retest tool json");
+        serde_json::from_str(&trimmed[start..=end]).expect("retest tool json")
+    }
+
+    async fn invoke_retest_text(name: &str, args: Value, workspace: Option<&str>) -> String {
+        let graph = build_agent(AgentBuild {
+            model: Arc::new(GenericFakeChatModel::new([
+                messages::ai("", None, &[messages::ToolCall::new(name, args, "retest-1")]),
+                json!("Recorded."),
+            ])),
+            role: "analyst".into(),
+            system_prompt: "Use retest tools as data.".into(),
+            backend: Arc::new(StateBackend) as BackendRef,
+            subagents: vec![],
+            tools: tools(),
+            model_info: ModelInfo::default(),
+            step_budget: None,
+            budget: None,
+            sandbox_notification: None,
+            model_override: None,
+            run_controls: None,
+        })
+        .expect("graph");
+        let mut state = json!({"messages":[{"role":"user","content":"Record the retest"}]});
+        if let Some(workspace) = workspace {
+            state["workspace_path"] = json!(workspace);
+        }
+        let output = Arc::new(graph).invoke(state).await.expect("invoke").value;
+        let message = output["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message.get("tool_call_id").and_then(Value::as_str) == Some("retest-1"))
+            .unwrap();
+        messages::content_text(message)
+    }
+
+    async fn invoke_retest(name: &str, args: Value, workspace: Option<&str>) -> Value {
+        tool_json(&invoke_retest_text(name, args, workspace).await)
+    }
+
+    #[test]
+    fn tools_export_three_retest_names() {
+        let names: Vec<_> = tools().iter().map(|tool| tool.name().to_string()).collect();
+        assert_eq!(names, RETEST_NAMES);
+    }
+
+    #[test]
+    fn tool_schemas_match_python_defaults() {
+        let exported = tools();
+        let record = exported[0].args_schema();
+        assert_eq!(
+            record["required"],
+            json!(["finding_id", "verdict", "summary", "evidence"])
+        );
+        assert_eq!(record["properties"]["negative_control"]["default"], "");
+        assert_eq!(
+            record["properties"]["environment_comparable"]["default"],
+            false
+        );
+        assert_eq!(record["properties"]["evidence_ids"]["default"], "");
+        assert_eq!(record["properties"]["preconditions"]["default"], "");
+        assert_eq!(record["properties"]["tested_by"]["default"], "retester");
+        let status = exported[1].args_schema();
+        assert_eq!(status["required"], json!(["finding_id"]));
+        let list = exported[2].args_schema();
+        assert_eq!(list["properties"]["finding_id"]["default"], "");
+        assert!(list.get("required").is_none() || list["required"] == json!([]));
+        for tool in &exported {
+            assert!(
+                tool.args_schema()["properties"]
+                    .as_object()
+                    .unwrap()
+                    .get("workspace_path")
+                    .is_none(),
+                "{} schema exposes workspace_path",
+                tool.name()
+            );
+        }
+    }
+
+    #[test]
+    fn tools_stay_unattached_on_live_roles() {
+        let backend: BackendRef = Arc::new(StateBackend);
+        for role in [
+            "analyst",
+            "recon",
+            "exploit",
+            "finding_reporter",
+            "finding_verifier",
+            "verifier",
+            "detector",
+        ] {
+            let inventories = [
+                roles::standard_tools(role, &[], &[], &[], &backend),
+                roles::tools_for_role(role, &[], &[], &[], &backend),
+            ];
+            for inventory in inventories {
+                let names: Vec<_> = inventory
+                    .iter()
+                    .map(|tool| tool.name().to_string())
+                    .collect();
+                for name in RETEST_NAMES {
+                    assert!(
+                        !names.iter().any(|attached| attached == name),
+                        "{role} attached {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unattached_tools_write_through_the_agent_graph() {
+        let workspace = tempfile::tempdir().unwrap();
+        let foreign = tempfile::tempdir().unwrap();
+        let recorded = invoke_retest(
+            "record_finding_retest",
+            json!({
+                "finding_id": "FIND-001",
+                "verdict": "reproduced",
+                "summary": "The injection still executes",
+                "evidence": "request/response pair",
+                "negative_control": "benign input returns 200",
+                "workspace_path": foreign.path().to_str().unwrap()
+            }),
+            Some(workspace.path().to_str().unwrap()),
+        )
+        .await;
+        assert_eq!(recorded["recorded"], true);
+        assert_eq!(recorded["status"], "reproduced");
+        assert_eq!(recorded["auto_mark_fixed"], false);
+        assert!(
+            workspace
+                .path()
+                .join("findings/retests/FIND-001.json")
+                .is_file()
+        );
+        assert!(!foreign.path().join("findings").exists());
+        let status = invoke_retest(
+            "get_finding_retest_status",
+            json!({"finding_id": "FIND-001"}),
+            Some(workspace.path().to_str().unwrap()),
+        )
+        .await;
+        assert_eq!(status["status"], "reproduced");
+        assert_eq!(status["retest_count"], 1);
+        let listed = invoke_retest(
+            "list_finding_retests",
+            json!({}),
+            Some(workspace.path().to_str().unwrap()),
+        )
+        .await;
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["findings"][0]["finding_id"], "FIND-001");
+        let missing_control = invoke_retest(
+            "record_finding_retest",
+            json!({
+                "finding_id": "FIND-001",
+                "verdict": "reproduced",
+                "summary": "The injection still executes",
+                "evidence": "request/response pair"
+            }),
+            Some(workspace.path().to_str().unwrap()),
+        )
+        .await;
+        assert!(
+            missing_control["error"]
+                .as_str()
+                .unwrap()
+                .contains("negative_control is required")
+        );
+    }
+
+    #[tokio::test]
+    async fn unattached_tools_return_unbound_json() {
+        let unbound = invoke_retest(
+            "get_finding_retest_status",
+            json!({"finding_id": "FIND-001"}),
+            None,
+        )
+        .await;
+        assert_eq!(unbound["error"], UNBOUND);
+        let listed = invoke_retest("list_finding_retests", json!({}), None).await;
+        assert_eq!(listed["error"], UNBOUND);
+        let recorded = invoke_retest(
+            "record_finding_retest",
+            json!({
+                "finding_id": "FIND-001",
+                "verdict": "inconclusive",
+                "summary": "could not reproduce after restart",
+                "evidence": "request/response pair"
+            }),
+            Some(""),
+        )
+        .await;
+        assert_eq!(recorded["error"], UNBOUND);
     }
 }
