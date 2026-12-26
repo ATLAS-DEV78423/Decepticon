@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -61,3 +62,30 @@ def test_status_does_not_claim_prompts_are_never_sent(
     assert telemetry.main(["status"]) == 0
 
     assert "NEVER transmitted" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("mode", "notice"),
+    [("off", "Telemetry is disabled"), ("basic", "Keep your install_id private")],
+)
+def test_preview_discloses_that_the_sample_omits_user_text(
+    mode: str,
+    notice: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("DECEPTICON_HOME", str(tmp_path))
+    monkeypatch.setenv("DECEPTICON_TELEMETRY", mode)
+    monkeypatch.setenv("DECEPTICON_TELEMETRY_ENDPOINT", "https://telemetry.invalid")
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("BENCHMARK_MODE", raising=False)
+
+    assert telemetry.main(["preview"]) == 0
+
+    preview = capsys.readouterr()
+    events = json.loads(preview.out)["events"]
+    assert events and all(event["type"] != "trajectory.step" for event in events)
+    assert "structural sample" in preview.err
+    assert "objectives and messages" in preview.err
+    assert notice in preview.err

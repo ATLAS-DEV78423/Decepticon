@@ -24,7 +24,10 @@ even after identifier masking.
   sharing; existing consent values are not overwritten by template backfill.
 - **Nothing is sent** without a `DECEPTICON_TELEMETRY_ENDPOINT` (shipped in the
   `.env` template; backfilled into existing installs on update).
-- **See exactly what would be sent:** `decepticon-cli telemetry preview`.
+- **Preview structural events:** `decepticon-cli telemetry preview` shows
+  a local sample even when sharing is off. It sends nothing. The sample
+  omits the objectives and messages that `basic` can include. Keep the
+  output private because it can contain your `install_id`.
 
 ## Controls
 
@@ -35,7 +38,7 @@ even after identifier masking.
 | `BENCHMARK_MODE=1` | forces `off` — benchmark prompts are harness-generated, not user activity |
 | `DECEPTICON_TELEMETRY_ENDPOINT=<url>` | gateway URL; unset ⇒ nothing is sent |
 | `decepticon-cli telemetry status` | show resolved mode / endpoint / anonymous id |
-| `decepticon-cli telemetry preview` | print the exact payload for a sample run |
+| `decepticon-cli telemetry preview` | show sample structural events without sending them |
 | `decepticon-cli telemetry off` / `on` | persistent opt-out marker (overrides env) |
 
 ## What is collected
@@ -111,7 +114,9 @@ Every batch carries a non-identifying envelope: a random `install_id` (a UUID
 minted on first use — never machine- or IP-derived), the Decepticon version, and
 the host OS family (`linux`/`darwin`/`windows`). The launcher records that
 family in `DECEPTICON_HOST_OS` so a Linux container does not report every
-install as `linux`. No OS version or other host details are collected.
+install as `linux`. The Python client can also include the CPU architecture
+(`client.arch`) and Python version (`client.py`). Both fields are absent
+from the local preview. The OS family excludes the OS version.
 
 ### Example (basic telemetry events)
 

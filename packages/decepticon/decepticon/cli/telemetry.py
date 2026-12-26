@@ -3,8 +3,8 @@
 Subcommands:
 
 * ``status``          show the resolved consent mode, endpoint, and anonymous id
-* ``preview``         print the EXACT payload that would be sent for a sample run
-                      (transparency before any data leaves the machine)
+* ``preview``         show a local sample of structural events only
+                      (basic telemetry can also include your objectives and messages)
 * ``enable``          give explicit consent for basic; prints the full
                       disclosure and persists the choice. ``research`` is
                       accepted as the old name for basic.
@@ -43,7 +43,7 @@ a step that still looks like an identifier is dropped, and other
 names or details in free text can remain. Your IP is dropped at the
 gateway. If an engagement cannot tolerate that, use off.
 
-Run `decepticon-cli telemetry preview` to see an example payload.
+Run `decepticon-cli telemetry preview` for a sample of structural events only.
 DO_NOT_TRACK=1 or `telemetry off` disables everything.
 """
 
@@ -113,7 +113,11 @@ def _preview(cfg: TelemetryConfig) -> int:
         os_name=cfg.os_name,
     )
     sink = TelemetrySink(preview_cfg, transport=lambda _u, _b: None)
-    print(f"# Exact payload that would be sent (tier {mode.value}):", file=sys.stderr)
+    notice = "Keep your install_id private." if cfg.enabled else "Telemetry is disabled."
+    sys.stderr.write(
+        f"# Local structural sample. Preview sends nothing. {notice}\n"
+        "# Basic telemetry can include your objectives and messages, omitted here.\n"
+    )
     print(json.dumps(sink.preview(_SAMPLE_EVENTS), indent=2))
     return 0
 
