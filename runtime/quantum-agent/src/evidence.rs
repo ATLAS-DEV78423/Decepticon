@@ -229,22 +229,36 @@ fn verify_tool(default_workspace: PathBuf, key: Option<Vec<u8>>) -> ToolRef {
     .into_ref()
 }
 
+fn export_tool(workspace: PathBuf) -> ToolRef {
+    bound_tool(
+        "export_session_asciicast",
+        "Convert a tmux pipe-pane log into an asciicast v2 recording.",
+        json!({"type":"object","properties":{"session_name":{"type":"string"},"pipe_pane_log_path":{"type":"string","default":""},"title":{"type":"string","default":""}},"required":["session_name"]}),
+        workspace,
+        |workspace, args| {
+            export_session_asciicast(
+                workspace,
+                arg_str(args, "session_name", ""),
+                arg_str(args, "pipe_pane_log_path", ""),
+                arg_str(args, "title", ""),
+            )
+        },
+    )
+}
+
+fn capture_tool(workspace: PathBuf) -> ToolRef {
+    bound_tool(
+        "capture_http_exchange",
+        "Capture one HTTP request and response as immutable digest-verified evidence.",
+        json!({"type":"object","properties":{"url":{"type":"string"},"method":{"type":"string","default":"GET"},"request_headers_json":{"type":"string","default":"{}"},"request_body":{"type":"string","default":""},"response_status":{"type":"integer","default":0},"response_headers_json":{"type":"string","default":"{}"},"response_body":{"type":"string","default":""},"agent":{"type":"string","default":""},"objective_id":{"type":"string","default":""},"finding_id":{"type":"string","default":""},"tags":{"type":"string","default":""},"exchange_id":{"type":"string","default":""}},"required":["url"]}),
+        workspace,
+        capture_http_exchange,
+    )
+}
+
 pub fn tools(default_workspace: PathBuf, key: Option<Vec<u8>>) -> Vec<ToolRef> {
     vec![
-        bound_tool(
-            "export_session_asciicast",
-            "Convert a tmux pipe-pane log into an asciicast v2 recording.",
-            json!({"type":"object","properties":{"session_name":{"type":"string"},"pipe_pane_log_path":{"type":"string","default":""},"title":{"type":"string","default":""}},"required":["session_name"]}),
-            default_workspace.clone(),
-            |workspace, args| {
-                export_session_asciicast(
-                    workspace,
-                    arg_str(args, "session_name", ""),
-                    arg_str(args, "pipe_pane_log_path", ""),
-                    arg_str(args, "title", ""),
-                )
-            },
-        ),
+        export_tool(default_workspace.clone()),
         bound_tool(
             "list_session_recordings",
             "List asciicast recordings captured for the current engagement.",
@@ -254,13 +268,7 @@ pub fn tools(default_workspace: PathBuf, key: Option<Vec<u8>>) -> Vec<ToolRef> {
         ),
         seal_tool(default_workspace.clone(), key.clone()),
         verify_tool(default_workspace.clone(), key),
-        bound_tool(
-            "capture_http_exchange",
-            "Capture one HTTP request and response as immutable digest-verified evidence.",
-            json!({"type":"object","properties":{"url":{"type":"string"},"method":{"type":"string","default":"GET"},"request_headers_json":{"type":"string","default":"{}"},"request_body":{"type":"string","default":""},"response_status":{"type":"integer","default":0},"response_headers_json":{"type":"string","default":"{}"},"response_body":{"type":"string","default":""},"agent":{"type":"string","default":""},"objective_id":{"type":"string","default":""},"finding_id":{"type":"string","default":""},"tags":{"type":"string","default":""},"exchange_id":{"type":"string","default":""}},"required":["url"]}),
-            default_workspace.clone(),
-            capture_http_exchange,
-        ),
+        capture_tool(default_workspace.clone()),
         bound_tool(
             "list_http_exchanges",
             "List captured HTTP exchanges newest first without bodies.",
@@ -500,21 +508,42 @@ fn export_asciicast(
     if segments.is_empty() && !content.is_empty() {
         segments.push(content.clone());
     }
-    let timestamps =
-        if let Some(sidecar) = sidecar.as_ref().filter(|rows| rows.len() >= segments.len()) {
-            sidecar
-                .iter()
-                .take(segments.len())
-                .map(|row| row.0)
-                .collect::<Vec<_>>()
-        } else {
-            if sidecar.is_some() {
-                timing_quality = "synthetic-fallback";
-            }
-            (0..segments.len())
-                .map(|index| index as f64 * SYNTHETIC_INTERVAL_SECONDS)
-                .collect()
-        };
+    let timestamps = asciicast_timestamps(sidecar.as_ref(), segments.len(), &mut timing_quality);
+    let out_path = write_cast(workspace, session_name, title, &segments, &timestamps)?;
+    write_cast_manifest(
+        log_path,
+        &out_path,
+        session_name,
+        timing_quality,
+        segments.len(),
+        timestamps.last().copied().unwrap_or(0.0),
+        content.chars().count(),
+    )
+}
+
+fn asciicast_timestamps(
+    sidecar: Option<&Vec<(f64, String)>>,
+    segments: usize,
+    timing_quality: &mut &str,
+) -> Vec<f64> {
+    if let Some(sidecar) = sidecar.filter(|rows| rows.len() >= segments) {
+        return sidecar.iter().take(segments).map(|row| row.0).collect();
+    }
+    if sidecar.is_some() {
+        *timing_quality = "synthetic-fallback";
+    }
+    (0..segments)
+        .map(|index| index as f64 * SYNTHETIC_INTERVAL_SECONDS)
+        .collect()
+}
+
+fn write_cast(
+    workspace: &Path,
+    session_name: &str,
+    title: &str,
+    segments: &[String],
+    timestamps: &[f64],
+) -> Result<PathBuf, String> {
     let mut header = json!({
         "version": 2,
         "width": 120,
@@ -540,19 +569,30 @@ fn export_asciicast(
         cast.push('\n');
     }
     fs::write(&out_path, cast).map_err(|error| error.to_string())?;
-    let duration = timestamps.last().copied().unwrap_or(0.0);
+    Ok(out_path)
+}
+
+fn write_cast_manifest(
+    log_path: &Path,
+    out_path: &Path,
+    session_name: &str,
+    timing_quality: &str,
+    segments: usize,
+    duration: f64,
+    bytes_in_log: usize,
+) -> Result<Value, String> {
     let manifest = json!({
         "session_name": session_name,
         "source_log": log_path.to_string_lossy(),
         "asciicast_path": out_path.to_string_lossy(),
         "timing_quality": timing_quality,
-        "segments": segments.len(),
+        "segments": segments,
         "duration_seconds": (duration * 1000.0).round() / 1000.0,
-        "bytes_in_log": content.chars().count(),
-        "bytes_in_cast": fs::metadata(&out_path).map_err(|error| error.to_string())?.len(),
+        "bytes_in_log": bytes_in_log,
+        "bytes_in_cast": fs::metadata(out_path).map_err(|error| error.to_string())?.len(),
     });
     fs::write(
-        cast_manifest_path(&out_path),
+        cast_manifest_path(out_path),
         serde_json::to_string_pretty(&manifest).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())?;
@@ -818,10 +858,22 @@ fn attach(
         load_record(workspace, exchange_id)?;
     }
     let mut links = load_links(workspace)?;
+    let snapshot = upsert_finding_link(&mut links, &finding_id, &cleaned, role, supports)?;
+    write_json_atomic(&links_path(workspace), &links)?;
+    Ok(json!({"attached": true, "finding_id": finding_id, "link": snapshot}))
+}
+
+fn upsert_finding_link(
+    links: &mut Value,
+    finding_id: &str,
+    cleaned: &[String],
+    role: &str,
+    supports: &str,
+) -> Result<Value, String> {
     let findings = links["findings"]
         .as_object_mut()
         .ok_or_else(|| "evidence links are malformed".to_string())?;
-    let link = findings.entry(finding_id.clone()).or_insert_with(
+    let link = findings.entry(finding_id.to_owned()).or_insert_with(
         || json!({"finding_id": finding_id, "exchange_ids": [], "attachments": []}),
     );
     let mut existing: Vec<String> = link
@@ -831,7 +883,7 @@ fn attach(
         .flatten()
         .filter_map(|item| item.as_str().map(ToOwned::to_owned))
         .collect();
-    for exchange_id in &cleaned {
+    for exchange_id in cleaned {
         if !existing.contains(exchange_id) {
             existing.push(exchange_id.clone());
         }
@@ -849,19 +901,17 @@ fn attach(
             "supports": supports.trim(),
             "attached_at": unix_secs_f64(),
         }));
-    let snapshot = link.clone();
-    write_json_atomic(&links_path(workspace), &links)?;
-    Ok(json!({"attached": true, "finding_id": finding_id, "link": snapshot}))
+    Ok(link.clone())
 }
 
 fn host_of(url: &str) -> String {
-    url.split("://")
-        .nth(1)
+    url.split_once("://")
+        .map(|(_, rest)| rest)
         .unwrap_or(url)
         .split('/')
         .next()
         .unwrap_or("")
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 fn capture_http_exchange(workspace: &Path, args: &Value) -> String {
@@ -872,7 +922,43 @@ fn capture_http_exchange(workspace: &Path, args: &Value) -> String {
 }
 
 fn capture_exchange(workspace: &Path, args: &Value) -> Result<Value, String> {
-    let url = arg_str(args, "url", "").trim();
+    let parsed = parse_capture_args(args)?;
+    let path = record_path(workspace, &parsed.exchange_id)?;
+    if path.exists() {
+        return Err(format!("exchange already exists: {}", parsed.exchange_id));
+    }
+    let record = build_exchange_record(&parsed);
+    write_exchange_record(&path, &record, &parsed.exchange_id)?;
+    let mut result = json!({"captured": true, "exchange": record});
+    if !parsed.finding_id.is_empty() {
+        result["finding"] = attach(
+            workspace,
+            &parsed.finding_id,
+            vec![parsed.exchange_id],
+            "proof",
+            "",
+        )?;
+    }
+    Ok(result)
+}
+
+struct CaptureArgs {
+    url: String,
+    method: String,
+    request_headers: BTreeMap<String, String>,
+    response_headers: BTreeMap<String, String>,
+    request_body: String,
+    response_body: String,
+    response_status: i64,
+    agent: String,
+    objective_id: String,
+    finding_id: String,
+    tags: Vec<String>,
+    exchange_id: String,
+}
+
+fn parse_capture_args(args: &Value) -> Result<CaptureArgs, String> {
+    let url = arg_str(args, "url", "").trim().to_owned();
     if url.is_empty() || url.chars().count() > 8000 {
         return Err("url is required and must be at most 8000 characters".into());
     }
@@ -884,11 +970,6 @@ fn capture_exchange(workspace: &Path, args: &Value) -> Result<Value, String> {
     if !(0..=999).contains(&response_status) {
         return Err("response_status must be between 0 and 999".into());
     }
-    let request_headers = parse_headers(arg_str(args, "request_headers_json", "{}"))?;
-    let response_headers = parse_headers(arg_str(args, "response_headers_json", "{}"))?;
-    let request_body = bounded_body(arg_str(args, "request_body", ""), "request_body")?;
-    let response_body = bounded_body(arg_str(args, "response_body", ""), "response_body")?;
-    let finding_id = safe_id(arg_str(args, "finding_id", ""), "finding_id", true)?;
     let mut exchange_id = safe_id(arg_str(args, "exchange_id", ""), "exchange_id", true)?;
     if exchange_id.is_empty() {
         exchange_id = format!(
@@ -897,42 +978,66 @@ fn capture_exchange(workspace: &Path, args: &Value) -> Result<Value, String> {
             &Uuid::new_v4().simple().to_string()[..6]
         );
     }
-    let path = record_path(workspace, &exchange_id)?;
-    if path.exists() {
-        return Err(format!("exchange already exists: {exchange_id}"));
-    }
-    let tags: Vec<String> = arg_str(args, "tags", "")
-        .split(',')
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .take(32)
-        .map(ToOwned::to_owned)
-        .collect();
+    Ok(CaptureArgs {
+        url,
+        method,
+        request_headers: parse_headers(arg_str(args, "request_headers_json", "{}"))?,
+        response_headers: parse_headers(arg_str(args, "response_headers_json", "{}"))?,
+        request_body: bounded_body(arg_str(args, "request_body", ""), "request_body")?,
+        response_body: bounded_body(arg_str(args, "response_body", ""), "response_body")?,
+        response_status,
+        agent: arg_str(args, "agent", "")
+            .trim()
+            .chars()
+            .take(120)
+            .collect(),
+        objective_id: arg_str(args, "objective_id", "")
+            .trim()
+            .chars()
+            .take(120)
+            .collect(),
+        finding_id: safe_id(arg_str(args, "finding_id", ""), "finding_id", true)?,
+        tags: arg_str(args, "tags", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .take(32)
+            .map(ToOwned::to_owned)
+            .collect(),
+        exchange_id,
+    })
+}
+
+fn build_exchange_record(parsed: &CaptureArgs) -> Value {
     let mut record = json!({
-        "id": exchange_id,
-        "method": method,
-        "url": url,
-        "host": host_of(url),
-        "request_headers": request_headers,
-        "request_body": request_body,
-        "response_status": response_status,
-        "response_headers": response_headers,
-        "response_body": response_body,
-        "agent": arg_str(args, "agent", "").trim().chars().take(120).collect::<String>(),
-        "objective_id": arg_str(args, "objective_id", "").trim().chars().take(120).collect::<String>(),
-        "finding_id": finding_id,
-        "tags": tags,
+        "id": parsed.exchange_id,
+        "method": parsed.method,
+        "url": parsed.url,
+        "host": host_of(&parsed.url),
+        "request_headers": parsed.request_headers,
+        "request_body": parsed.request_body,
+        "response_status": parsed.response_status,
+        "response_headers": parsed.response_headers,
+        "response_body": parsed.response_body,
+        "agent": parsed.agent,
+        "objective_id": parsed.objective_id,
+        "finding_id": parsed.finding_id,
+        "tags": parsed.tags,
         "captured_at": unix_secs_f64(),
     });
     record["request_sha256"] = json!(digest(&request_text(&record)));
     record["response_sha256"] = json!(digest(&response_text(&record)));
+    record
+}
+
+fn write_exchange_record(path: &Path, record: &Value, exchange_id: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(path)
         .map_err(|error| {
             if path.exists() {
                 format!("exchange already exists: {exchange_id}")
@@ -941,16 +1046,11 @@ fn capture_exchange(workspace: &Path, args: &Value) -> Result<Value, String> {
             }
         })?;
     file.write_all(
-        serde_json::to_string_pretty(&sort_value(&record))
+        serde_json::to_string_pretty(&sort_value(record))
             .map_err(|error| error.to_string())?
             .as_bytes(),
     )
-    .map_err(|error| error.to_string())?;
-    let mut result = json!({"captured": true, "exchange": record});
-    if !finding_id.is_empty() {
-        result["finding"] = attach(workspace, &finding_id, vec![exchange_id], "proof", "")?;
-    }
-    Ok(result)
+    .map_err(|error| error.to_string())
 }
 
 fn list_http_exchanges(workspace: &Path, args: &Value) -> String {
@@ -983,30 +1083,35 @@ fn list_http_exchanges(workspace: &Path, args: &Value) -> String {
             continue;
         }
         match load_record(workspace, exchange_id) {
-            Ok(record) => {
-                if !host.is_empty()
-                    && record.get("host").and_then(Value::as_str)
-                        != Some(&host.to_ascii_lowercase())
-                {
-                    continue;
-                }
-                if !url_contains.is_empty()
-                    && !record
-                        .get("url")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .contains(url_contains)
-                {
-                    continue;
-                }
-                if !agent.is_empty() && record.get("agent").and_then(Value::as_str) != Some(agent) {
-                    continue;
-                }
+            Ok(record) if exchange_matches(&record, host, url_contains, agent) => {
                 records.push(record);
             }
+            Ok(_) => {}
             Err(_) => invalid.push(exchange_id.to_owned()),
         }
     }
+    pretty(&summarize_exchanges(records, invalid, limit))
+}
+
+fn exchange_matches(record: &Value, host: &str, url_contains: &str, agent: &str) -> bool {
+    if !host.is_empty()
+        && record.get("host").and_then(Value::as_str) != Some(host.to_lowercase().as_str())
+    {
+        return false;
+    }
+    if !url_contains.is_empty()
+        && !record
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains(url_contains)
+    {
+        return false;
+    }
+    agent.is_empty() || record.get("agent").and_then(Value::as_str) == Some(agent)
+}
+
+fn summarize_exchanges(mut records: Vec<Value>, invalid: Vec<String>, limit: i64) -> Value {
     records.sort_by(|left, right| {
         right
             .get("captured_at")
@@ -1021,7 +1126,7 @@ fn list_http_exchanges(workspace: &Path, args: &Value) -> String {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     records.truncate(limit.clamp(1, 500) as usize);
-    pretty(&json!({
+    json!({
         "total": records.len(),
         "invalid": invalid,
         "exchanges": records.iter().map(|record| json!({
@@ -1037,7 +1142,7 @@ fn list_http_exchanges(workspace: &Path, args: &Value) -> String {
             "request_sha256": record.get("request_sha256"),
             "response_sha256": record.get("response_sha256"),
         })).collect::<Vec<_>>(),
-    }))
+    })
 }
 
 fn get_http_exchange(workspace: &Path, args: &Value) -> String {
@@ -1073,8 +1178,21 @@ fn verify_finding_evidence(workspace: &Path, args: &Value) -> String {
     }
 }
 
-fn verify_finding(workspace: &Path, args: &Value) -> Result<Value, String> {
-    let finding_id = safe_id(arg_str(args, "finding_id", ""), "finding_id", false)?;
+fn unique_ids(items: Vec<String>) -> Vec<String> {
+    let mut unique = Vec::new();
+    for item in items {
+        if !unique.contains(&item) {
+            unique.push(item);
+        }
+    }
+    unique
+}
+
+fn requested_exchange_ids(
+    workspace: &Path,
+    args: &Value,
+    finding_id: &str,
+) -> Result<Vec<String>, String> {
     let mut requested: Vec<String> = arg_str(args, "exchange_ids", "")
         .split(',')
         .map(str::trim)
@@ -1083,7 +1201,7 @@ fn verify_finding(workspace: &Path, args: &Value) -> Result<Value, String> {
         .collect();
     if requested.is_empty() {
         requested = load_links(workspace)?["findings"]
-            .get(&finding_id)
+            .get(finding_id)
             .and_then(|link| link.get("exchange_ids"))
             .and_then(Value::as_array)
             .into_iter()
@@ -1091,12 +1209,54 @@ fn verify_finding(workspace: &Path, args: &Value) -> Result<Value, String> {
             .filter_map(|item| item.as_str().map(ToOwned::to_owned))
             .collect();
     }
-    let mut unique = Vec::new();
-    for item in requested {
-        if !unique.contains(&item) {
-            unique.push(item);
+    Ok(unique_ids(requested))
+}
+
+fn push_record_corpus(corpus: &mut Vec<String>, record: &Value) {
+    corpus.push(
+        record
+            .get("request_body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    );
+    corpus.push(
+        record
+            .get("response_body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+    );
+    corpus.push(request_text(record));
+    corpus.push(response_text(record));
+}
+
+fn classify_exchange(
+    workspace: &Path,
+    exchange_id: &str,
+    corpus: &mut Vec<String>,
+    missing: &mut Vec<String>,
+    tampered: &mut Vec<String>,
+) -> Result<(), String> {
+    match load_record(workspace, exchange_id) {
+        Ok(record) => push_record_corpus(corpus, &record),
+        Err(error) => {
+            if error.contains("canonical identifier") {
+                return Err(error);
+            }
+            if record_path(workspace, exchange_id)?.exists() {
+                tampered.push(exchange_id.to_owned());
+            } else {
+                missing.push(exchange_id.to_owned());
+            }
         }
     }
+    Ok(())
+}
+
+fn verify_finding(workspace: &Path, args: &Value) -> Result<Value, String> {
+    let finding_id = safe_id(arg_str(args, "finding_id", ""), "finding_id", false)?;
+    let unique = requested_exchange_ids(workspace, args, &finding_id)?;
     let quotes: Vec<String> = arg_str(args, "quotes", "")
         .split('\n')
         .filter(|item| !item.trim().is_empty())
@@ -1106,37 +1266,13 @@ fn verify_finding(workspace: &Path, args: &Value) -> Result<Value, String> {
     let mut tampered_exchanges = Vec::new();
     let mut corpus = Vec::new();
     for exchange_id in &unique {
-        match load_record(workspace, exchange_id) {
-            Ok(record) => {
-                corpus.push(
-                    record
-                        .get("request_body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                );
-                corpus.push(
-                    record
-                        .get("response_body")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned(),
-                );
-                corpus.push(request_text(&record));
-                corpus.push(response_text(&record));
-            }
-            Err(error) => {
-                if error.contains("canonical identifier") {
-                    return Err(error);
-                }
-                let path = record_path(workspace, exchange_id)?;
-                if path.exists() {
-                    tampered_exchanges.push(exchange_id.clone());
-                } else {
-                    missing_exchanges.push(exchange_id.clone());
-                }
-            }
-        }
+        classify_exchange(
+            workspace,
+            exchange_id,
+            &mut corpus,
+            &mut missing_exchanges,
+            &mut tampered_exchanges,
+        )?;
     }
     let missing_quotes: Vec<String> = quotes
         .iter()
@@ -1536,6 +1672,26 @@ mod tests {
             &json!({"exchange_id": "x-hdr"}),
         ));
         assert_eq!(fetched["exchange"]["id"], "x-hdr");
+    }
+
+    #[test]
+    fn host_split_matches_python_once_and_lower() {
+        let temp = tempfile::tempdir().unwrap();
+        let captured = capture(
+            temp.path(),
+            json!({
+                "exchange_id": "x-host",
+                "finding_id": "",
+                "url": "https://user@Host.Example:8443/path",
+            }),
+        );
+        assert_eq!(captured["exchange"]["host"], "user@host.example:8443");
+        let listed = parse(list_http_exchanges(
+            temp.path(),
+            &json!({"host": "USER@HOST.EXAMPLE:8443"}),
+        ));
+        assert_eq!(listed["total"], 1);
+        assert_eq!(listed["exchanges"][0]["id"], "x-host");
     }
 
     #[test]
