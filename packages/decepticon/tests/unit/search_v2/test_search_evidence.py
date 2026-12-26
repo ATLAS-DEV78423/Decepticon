@@ -491,3 +491,20 @@ def test_verifier_seal_rejected_when_verified_finding_has_no_evidence(tmp_path: 
     assert (
         list_artifacts(refuted)[0].revisions[-1].draft.metadata["verification_status"] == "refuted"
     )
+
+
+def test_outside_root_evidence_reference_rejects_edit_without_aborting_run(
+    tmp_path: Path,
+) -> None:
+    """A finding whose evidence pointer sits outside the evidence roots must fail
+    as a rejected draft edit (ArtifactError), not escape as a bare ValueError
+    that kills the whole run."""
+    registry, scoped = candidate(tmp_path)
+    artifact = list_artifacts(registry)[0]
+    scoped.edit(
+        "/workspace/" + artifact.current_path,
+        '"findings/evidence/proof.http"',
+        '"findings/verify/proof.http"',
+    )
+    with pytest.raises(ArtifactError, match="evidence reference"):
+        verify(registry, scoped)
