@@ -1,13 +1,9 @@
-//! Operator LLM timeouts for the Rust OpenAI-compatible client.
-//!
-//! Python reads `DECEPTICON_LLM_TIMEOUT_SECONDS` for the whole-request guard
-//! and `DECEPTICON_LLM__TIMEOUT` for the HTTP transport. The same names set
-//! the Rust request deadline and read timeout. Only expiry of the request
-//! deadline is reported as `LLM request timed out after N seconds`.
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
-use std::time::{Duration, Instant};
-
-use quantum_agent_harness::prelude::{ChatModel, ChatOpenAi};
+use quantum_agent_harness::prelude::{ChatModel, ChatOpenAi, OpenAiConfig};
 use quantum_agent_harness::quantum_agent::checkpoint::value::BoxFut;
 use quantum_agent_harness::quantum_agent::errors::{Fail, fail};
 use quantum_agent_harness::quantum_agent_llm::chat_model::{
@@ -82,46 +78,88 @@ pub(crate) fn apply_llm_timeouts(
     config: &mut quantum_agent_harness::prelude::OpenAiConfig,
 ) -> Result<LlmTimeouts, Fail> {
     let timeouts = resolve_llm_timeouts()?;
-    config.timeout = Some(timeouts.request);
+    // The crate treats `timeout` as its own whole-call deadline and maps that
+    // expiry to `OpenAITimeoutError`. Leave it unset so Quantum owns the
+    // request guard and transport timeouts remain crate `OpenAITimeoutError`.
+    config.timeout = None;
     config.read_timeout = timeouts.transport;
     Ok(timeouts)
 }
 
-pub(crate) fn share_openai_model(model: ChatOpenAi) -> std::sync::Arc<dyn ChatModel> {
-    let request_seconds = model
-        .config()
-        .timeout
-        .map(|timeout| timeout.as_secs_f64())
-        .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECONDS);
-    std::sync::Arc::new(TimeoutReportingModel {
-        inner: model,
-        request_seconds,
-    })
+struct SharedOpenAiConfig {
+    model: Weak<dyn ChatModel>,
+    config: OpenAiConfig,
 }
 
-struct TimeoutReportingModel {
+fn shared_openai_configs() -> &'static Mutex<HashMap<usize, SharedOpenAiConfig>> {
+    static CONFIGS: OnceLock<Mutex<HashMap<usize, SharedOpenAiConfig>>> = OnceLock::new();
+    CONFIGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn model_key(model: &Arc<dyn ChatModel>) -> usize {
+    Arc::as_ptr(model) as *const () as usize
+}
+
+fn remember_openai_config(model: &Arc<dyn ChatModel>, config: OpenAiConfig) {
+    let mut configs = shared_openai_configs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    configs.retain(|_, entry| entry.model.strong_count() > 0);
+    configs.insert(
+        model_key(model),
+        SharedOpenAiConfig {
+            model: Arc::downgrade(model),
+            config,
+        },
+    );
+}
+
+pub(crate) fn recover_openai_config(model: &Arc<dyn ChatModel>) -> Option<OpenAiConfig> {
+    let mut configs = shared_openai_configs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    configs.retain(|_, entry| entry.model.strong_count() > 0);
+    let entry = configs.get(&model_key(model))?;
+    let live = entry.model.upgrade()?;
+    Arc::ptr_eq(&live, model).then(|| entry.config.clone())
+}
+
+pub(crate) fn share_openai_model(model: ChatOpenAi) -> std::sync::Arc<dyn ChatModel> {
+    let timeouts = resolve_llm_timeouts().unwrap_or(LlmTimeouts {
+        request: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECONDS as u64),
+        transport: Duration::from_secs(DEFAULT_TRANSPORT_TIMEOUT_SECONDS as u64),
+        request_seconds: DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    });
+    let config = model.config().clone();
+    let shared: Arc<dyn ChatModel> = Arc::new(RequestGuardModel {
+        inner: model,
+        request: timeouts.request,
+        request_seconds: timeouts.request_seconds,
+    });
+    remember_openai_config(&shared, config);
+    shared
+}
+
+struct RequestGuardModel {
     inner: ChatOpenAi,
+    request: Duration,
     request_seconds: f64,
 }
 
-impl TimeoutReportingModel {
-    fn report(&self, started: Instant, error: Fail) -> Fail {
-        match error {
-            Fail::Py(kind, message)
-                if kind == "OpenAITimeoutError"
-                    && message == "Request timed out."
-                    && started.elapsed().as_secs_f64() + 0.001 >= self.request_seconds =>
-            {
-                fail(
-                    "OpenAITimeoutError",
-                    format!(
-                        "LLM request timed out after {} seconds",
-                        format_seconds(self.request_seconds)
-                    ),
-                )
-            }
-            other => other,
-        }
+async fn with_request_guard<T>(
+    request: Duration,
+    request_seconds: f64,
+    fut: impl Future<Output = Result<T, Fail>>,
+) -> Result<T, Fail> {
+    match tokio::time::timeout(request, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(fail(
+            "LLMTimeoutError",
+            format!(
+                "LLM request timed out after {} seconds",
+                format_seconds(request_seconds)
+            ),
+        )),
     }
 }
 
@@ -134,21 +172,14 @@ fn format_seconds(seconds: f64) -> String {
     }
 }
 
-impl ChatModel for TimeoutReportingModel {
+impl ChatModel for RequestGuardModel {
     fn invoke(&self, req: ModelRequest) -> BoxFut<Result<Value, Fail>> {
         let inner = self.inner.clone();
+        let request = self.request;
         let request_seconds = self.request_seconds;
-        Box::pin(async move {
-            let started = Instant::now();
-            let reporter = TimeoutReportingModel {
-                inner: inner.clone(),
-                request_seconds,
-            };
-            inner
-                .invoke(req)
-                .await
-                .map_err(|error| reporter.report(started, error))
-        })
+        Box::pin(
+            async move { with_request_guard(request, request_seconds, inner.invoke(req)).await },
+        )
     }
 
     fn invoke_structured(
@@ -157,17 +188,15 @@ impl ChatModel for TimeoutReportingModel {
         schema: Value,
     ) -> BoxFut<Result<Value, Fail>> {
         let inner = self.inner.clone();
+        let request = self.request;
         let request_seconds = self.request_seconds;
         Box::pin(async move {
-            let started = Instant::now();
-            let reporter = TimeoutReportingModel {
-                inner: inner.clone(),
+            with_request_guard(
+                request,
                 request_seconds,
-            };
-            inner
-                .invoke_structured(messages, schema)
-                .await
-                .map_err(|error| reporter.report(started, error))
+                inner.invoke_structured(messages, schema),
+            )
+            .await
         })
     }
 
@@ -178,17 +207,15 @@ impl ChatModel for TimeoutReportingModel {
         opts: StructuredOptions,
     ) -> BoxFut<Result<Value, Fail>> {
         let inner = self.inner.clone();
+        let request = self.request;
         let request_seconds = self.request_seconds;
         Box::pin(async move {
-            let started = Instant::now();
-            let reporter = TimeoutReportingModel {
-                inner: inner.clone(),
+            with_request_guard(
+                request,
                 request_seconds,
-            };
-            inner
-                .invoke_structured_with(req, schema, opts)
-                .await
-                .map_err(|error| reporter.report(started, error))
+                inner.invoke_structured_with(req, schema, opts),
+            )
+            .await
         })
     }
 
@@ -287,20 +314,19 @@ mod tests {
         format!("http://{address}/v1")
     }
 
-    fn client(endpoint: &str, request: Duration, transport: Duration) -> TimeoutReportingModel {
+    fn client(endpoint: &str, request: Duration, transport: Duration) -> RequestGuardModel {
         let directory = tempfile::tempdir().expect("key directory");
         let key_file = directory.path().join("key");
         std::fs::write(&key_file, "local-test-key").expect("key file");
-        let mut config = OpenAiConfig::new(endpoint, "local-test")
-            .api_key_file(key_file)
-            .timeout(request);
+        let mut config = OpenAiConfig::new(endpoint, "local-test").api_key_file(key_file);
+        config.timeout = None;
         config.read_timeout = transport;
         config.max_retries = 0;
-        // Keep the key file until the client has read it.
         let model = ChatOpenAi::new(config).expect("client");
         drop(directory);
-        TimeoutReportingModel {
+        RequestGuardModel {
             inner: model,
+            request,
             request_seconds: request.as_secs_f64(),
         }
     }
@@ -322,7 +348,7 @@ mod tests {
             .expect_err("guard expiry");
         assert_eq!(
             error.to_string(),
-            "OpenAITimeoutError: LLM request timed out after 0.2 seconds"
+            "LLMTimeoutError: LLM request timed out after 0.2 seconds"
         );
     }
 
@@ -352,7 +378,7 @@ mod tests {
         let mut config =
             OpenAiConfig::new("http://127.0.0.1:9/v1", "local-test").api_key_file(key_file);
         let timeouts = apply_llm_timeouts(&mut config).expect("timeouts");
-        assert_eq!(config.timeout, Some(timeouts.request));
+        assert_eq!(config.timeout, None);
         assert_eq!(config.read_timeout, timeouts.transport);
         let _shared = share_openai_model(ChatOpenAi::new(config).expect("client"));
     }

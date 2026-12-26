@@ -29,6 +29,7 @@ func TestHasUsableProvider(t *testing.T) {
 	home := t.TempDir()
 	writeHomeFile(t, home, ".claude/.credentials.json", `{"claudeAiOauth":{"accessToken":"tok"}}`)
 	writeHomeFile(t, home, ".codex/auth.json", `{"tokens":{"access_token":"tok"}}`)
+	writeHomeFile(t, home, ".grok/auth.json", `{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"tok"}}`)
 	writeHomeFile(t, home, ".config/gemini/tokens.json", `{"access_token":"tok"}`)
 	vertexCreds := filepath.Join(home, "sa.json")
 	if err := os.WriteFile(vertexCreds, []byte(`{"type":"service_account"}`), 0o600); err != nil {
@@ -179,6 +180,8 @@ func TestHasUsableProvider(t *testing.T) {
 		{"claude credentials file", map[string]string{"DECEPTICON_AUTH_CLAUDE_CODE": "true"}, home, true},
 		{"chatgpt toggle only", map[string]string{"DECEPTICON_AUTH_CHATGPT": "true"}, "", false},
 		{"chatgpt auth.json", map[string]string{"DECEPTICON_AUTH_CHATGPT": "true"}, home, true},
+		{"grok toggle only", map[string]string{"DECEPTICON_AUTH_GROK": "true"}, "", false},
+		{"grok cli auth.json", map[string]string{"DECEPTICON_AUTH_GROK": "true"}, home, true},
 		{"gemini placeholder cookie", map[string]string{
 			"DECEPTICON_AUTH_GEMINI":   "true",
 			"GEMINI_SESSION_COOKIES":   "your-gemini-cookies-here",

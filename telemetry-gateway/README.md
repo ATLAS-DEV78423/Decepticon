@@ -23,19 +23,20 @@ gateway holds the secret and forwards server-side. It also lets us:
 | Invariant | How the gateway enforces it |
 |---|---|
 | **Drop client IP** | The user's IP is invisible to PostHog (the *gateway* is the connecting client); we also set `$geoip_disable`. IP is used only transiently as a rate-limit key, never stored or forwarded. |
-| **Tier-C never leaks** | Fail-closed content scan (`src/tierc.ts`): if a client bug lets a raw IP / cred / host through, the **whole batch is rejected (422)** — the matched value is never echoed or logged. |
-| **Off-contract data dropped** | Strict Zod schema (`src/schema.ts`): unknown envelope/event keys are rejected (400). The schema is a closed allow-list of non-identifying scalar/enum fields. |
+| **Tier-C matches** | When the content scan (`src/tierc.ts`) detects a forbidden pattern, the **whole batch is rejected (422)**. The matched value is never echoed or logged. |
+| **Off-contract data dropped** | The schema in `src/schema.ts` rejects unknown envelope and event keys (400). Allowed fields include masked text. |
 | **Abuse cap** | Per-`install_id` rate limit on a public endpoint. |
 
-This mirrors Stacklok ToolHive's design (a security tool with the same threat
-model): a maintainer collector receiving only anonymous, identifier-stripped
-counts.
+With `basic` telemetry, the gateway can receive your objectives and messages
+in `trajectory.step` events alongside usage counts. Masking can leave names
+and other sensitive details in free text.
+See [the telemetry disclosure](../TELEMETRY.md) for examples and how to opt out.
 
 ## Data flow
 
 ```
 Decepticon client (URL only, no secret)
-   │  POST /v1/telemetry   { Tier-A batch, batched + gzipped }
+   │  POST /v1/telemetry   { Tier A or R batch }
    ▼
 Cloudflare Worker (this)
    │  1. method/size/content-type guards
@@ -51,7 +52,7 @@ PostHog  /batch/   (funnels, distributions, ATT&CK heatmap — §5 outputs)
 
 | File | Role |
 |---|---|
-| `src/schema.ts` | **Canonical Tier-A contract** (Zod). Runtime ingest validation. |
+| `src/schema.ts` | **Canonical telemetry contract** (Zod). Runtime ingest validation. |
 | `schema.json` | Language-neutral mirror (JSON Schema) — the Python client validates against this. Keep in sync with `schema.ts`. |
 | `src/tierc.ts` | Fail-closed forbidden-content scanner (IPv4/6, email, URL, host, AWS key, JWT, MAC, user:pass, private key, opaque blob). |
 | `src/posthog.ts` | Forwarder to PostHog `/batch/` with privacy hardening. |
@@ -86,7 +87,7 @@ format. `schema.ts` is authoritative for ingest; `schema.json` is what the
 Python client should validate against before sending. When you change one,
 change the other (a generator can replace the hand-mirror later).
 
-## Next steps (not in this PoC)
+## Original PoC roadmap (historical)
 
 1. Python client emitter — reuse `event_log.py` shapes, POST Tier-A batches.
 2. Consent CLI — `decepticon telemetry status|off|preview`, honor `DO_NOT_TRACK`.

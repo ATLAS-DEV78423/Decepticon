@@ -197,6 +197,7 @@ fn build_agent_named(
         "soundwave"
             | "autohunt"
             | "blue_cell"
+            | "autobot"
             | "vulnresearch"
             | "detector"
             | "verifier"
@@ -218,7 +219,9 @@ fn build_agent_named(
     if role == "decepticon" {
         tools.push(search::runtime::inspect_artifacts_tool());
         tools.extend(search::runtime::artifact_mutation_tools(backend.clone()));
-        middleware.push(Arc::new(search::runtime::SearchCheckpointMiddleware));
+        middleware.push(Arc::new(search::runtime::SearchCheckpointMiddleware::new(
+            backend.clone(),
+        )));
     }
     let mut subagents = Some(subagents);
     for slot in role_slots {
@@ -268,6 +271,9 @@ fn build_agent_named(
                 if let Some(run_controls) = &run_controls {
                     middleware.push(run_controls.clone());
                 }
+            }
+            "proxy-key-override" => {
+                middleware.push(Arc::new(crate::proxy_key::ProxyKeyOverrideMiddleware));
             }
             "filesystem" => middleware.push(Arc::new(
                 filesystem::DecepticonFilesystemMiddleware::new(backend.clone()),

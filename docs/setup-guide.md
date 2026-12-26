@@ -12,6 +12,7 @@ Complete installation, authentication, and configuration reference.
   - [API Keys](#api-keys)
   - [Claude Max/Pro Subscription (OAuth)](#claude-maxpro-subscription-oauth)
   - [ChatGPT Pro/Plus Subscription (OAuth)](#chatgpt-proplus-subscription-oauth)
+  - [xAI SuperGrok (OAuth)](#xai-supergrok-oauth)
 - [Supported Providers](#supported-providers)
 - [Model Profiles](#model-profiles)
 - [CLI Reference](#cli-reference)
@@ -361,9 +362,9 @@ default fallback chain; pick a specific route at runtime with `/model`
 >
 > OpenCode Go shares its key format with OpenCode Zen but not its billing:
 > a Go key used on the Zen base is charged to the credit balance instead of
-> the Go plan, without an error. Set `OPENCODE_GO_API_KEY` in `.env` (the
-> `decepticon onboard` wizard does not offer Go yet); setting
-> `OPENCODE_API_KEY` selects Zen.
+> the Go plan, without an error. Choose **OpenCode Go** in
+> `decepticon onboard` (or set `OPENCODE_GO_API_KEY` in `.env`); choose
+> **OpenCode Zen** (or set `OPENCODE_API_KEY`) for Zen.
 >
 > If you set a `DECEPTICON_BUDGET__*` USD cap, the Go routes for DeepSeek V4.1
 > Flash and MiniMax M3 use their published peak token rates in LiteLLM's
@@ -646,19 +647,24 @@ Token file: `~/.config/copilot/tokens.json`
 
 ### xAI SuperGrok (OAuth)
 
-Use your X Premium+ subscription for Grok-3 access.
+Use your Grok subscription the same way Decepticon uses ChatGPT and Claude: official CLI login, then the credential file.
 
 **Setup:**
 
-1. Extract `auth_token` cookie from grok.x.ai or x.com
-2. Configure:
+1. Install the Grok CLI and sign in on the host:
+
+```bash
+grok login
+ls ~/.grok/auth.json
+```
+
+2. Enable the subscription:
 
 ```bash
 DECEPTICON_AUTH_GROK=true
-GROK_SESSION_TOKEN=your-x-auth-token
 ```
 
-Token file: `~/.config/grok/tokens.json`
+Or select SuperGrok in `decepticon onboard`. The launcher mounts `~/.grok/auth.json` into the LiteLLM container at `/run/decepticon/grok.auth.json`. Existing installs may still use `GROK_ACCESS_TOKEN`, `GROK_SESSION_TOKEN`, or `~/.config/grok/tokens.json`.
 
 ---
 
@@ -830,7 +836,7 @@ The wizard walks through 6 screens:
 | 5 | Profile | `eco` (balanced), `max` (performance), `test` (dev), `custom` (any model) |
 | 6 | Observability | Optional LangSmith tracing |
 
-The wizard asks about [research telemetry](../TELEMETRY.md) separately from LangSmith. Fresh installs preselect sharing. Your objectives, commands, and observations may still contain sensitive text after masking. Select **No** to decline sharing.
+The wizard asks about [basic telemetry](../TELEMETRY.md) separately from LangSmith. Fresh installs preselect sharing. Your objectives, commands, and observations may still contain sensitive text after masking. Select **No** to decline sharing.
 
 Configuration saves to `~/.decepticon/.env`. Re-run anytime with `decepticon onboard --reset`.
 
@@ -1121,6 +1127,12 @@ The Decepticon `auth/` ChatGPT handler reads the Codex CLI credential
 store at `~/.codex/auth.json`. If the file is missing or the refresh
 token is rejected, run `codex login` on the host and retry. The handler
 picks up the refreshed file automatically (no container restart needed).
+
+**SuperGrok: missing or expired auth**
+
+The Grok handler reads the Grok CLI credential store at `~/.grok/auth.json`.
+If the file is missing or the refresh token is rejected, run `grok login` on
+the host and retry.
 
 **API Key: "401 Unauthorized"**
 

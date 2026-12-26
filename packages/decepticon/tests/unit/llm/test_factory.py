@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -11,6 +12,7 @@ from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 
 from decepticon.llm.factory import (
+    _API_METHOD_ENV,
     LLM_MAX_TOKENS_ENV,
     LLMFactory,
     _is_real_key,
@@ -30,6 +32,20 @@ from decepticon_core.types.llm import (
     ModelProfile,
     ProxyConfig,
 )
+
+
+@pytest.fixture(autouse=True)
+def _scrub_ambient_provider_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Credential detection reads the process environment, so any provider key
+    exported by the developer shell would break every exact-chain assertion
+    below. Scrub the factory's own ``_API_METHOD_ENV`` map whole — plus the
+    ``GH_TOKEN`` alias and the OAuth intent flags — so adding a provider to the
+    factory cannot silently make this module host-dependent.
+    """
+    for env_var in (*_API_METHOD_ENV.values(), "GH_TOKEN"):
+        monkeypatch.delenv(env_var, raising=False)
+    for env_var in [name for name in os.environ if name.startswith("DECEPTICON_AUTH_")]:
+        monkeypatch.delenv(env_var, raising=False)
 
 
 class TestIsRealKey:
@@ -125,6 +141,15 @@ class TestOAuthCredentialsPresent:
         monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setenv("CODEX_AUTH_PATH", str(good))
         assert _oauth_credentials_present(AuthMethod.OPENAI_OAUTH) is True
+
+    def test_grok_cli_path_via_env_override(self, monkeypatch, tmp_path) -> None:
+        good = tmp_path / "auth.json"
+        good.write_text(
+            '{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {"key": "session"}}'
+        )
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("GROK_AUTH_PATH", str(good))
+        assert _oauth_credentials_present(AuthMethod.GROK_OAUTH) is True
 
 
 class TestOAuthEnvCredentials:
@@ -281,6 +306,12 @@ class TestMaxTokensResolution:
 
 
 class TestLLMFactory:
+    @pytest.fixture(autouse=True)
+    def _configured_provider_for_payloads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Payload serialization now refuses a process with no usable provider.
+        # These tests inspect request shape, not credential discovery.
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-realtokenfortestingauthrouting12345")
+
     def setup_method(self):
         self.proxy = ProxyConfig(url="http://localhost:4000", api_key="test-key")
         # Build an explicit mapping so the test doesn't depend on env vars.
@@ -403,6 +434,7 @@ class TestLLMFactory:
 
         monkeypatch.delenv(LLM_MAX_TOKENS_ENV, raising=False)
         monkeypatch.setenv("DECEPTICON_LLM_DISABLE_STREAMING", "true")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-realtokenfortestingauthrouting12345")
         server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -481,6 +513,8 @@ class TestLLMFactory:
     )
     def test_claude_tool_turn_preserves_thinking_blocks(self, monkeypatch, model_id) -> None:
         from decepticon.llm.factory import _ClaudeThinkingChatOpenAI
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-realtokenfortestingauthrouting12345")
 
         requests: list[dict] = []
         blocks = [
@@ -578,6 +612,7 @@ class TestLLMFactory:
         assert all("temperature" not in request for request in requests)
 
     def test_gpt6_tool_call_posts_to_proxy_responses_endpoint(self, monkeypatch) -> None:
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-realopenaitokenfortestingauthrouting12345")
         requests: list[tuple[str, dict]] = []
 
         class ProxyHandler(BaseHTTPRequestHandler):
@@ -790,6 +825,7 @@ class TestLLMFactory:
         assert names == [
             "openai/gpt-5-nano",
             "gemini/gemini-3.5-flash-lite",
+            "minimax/MiniMax-M2.7-highspeed",
             "deepseek/deepseek-v4-flash",
             "openrouter/anthropic/claude-haiku-4-5",
             "nvidia_nim/meta/llama-3.2-3b-instruct",
@@ -838,10 +874,10 @@ class TestLLMFactoryEmptyChainValidation:
         self.proxy = ProxyConfig(url="http://localhost:4000", api_key="test-key")
 
     def test_empty_tier_raises_at_init_with_inventory_listed(self) -> None:
-        # MINIMAX_API has only HIGH+MID entries in METHOD_MODELS — no LOW.
+        # MISTRAL_API has only HIGH+MID entries in METHOD_MODELS — no LOW.
         # ECO routes ``recon`` (and other LOW roles) to Tier.LOW, so the
         # LOW chain resolves to []. The factory must refuse to construct.
-        creds = Credentials(methods=[AuthMethod.MINIMAX_API])
+        creds = Credentials(methods=[AuthMethod.MISTRAL_API])
         with pytest.raises(ValueError) as exc_info:
             LLMFactory(self.proxy, credentials=creds, profile=ModelProfile.ECO)
         msg = str(exc_info.value)
@@ -849,12 +885,12 @@ class TestLLMFactoryEmptyChainValidation:
         assert "low" in msg.lower()
         # Echoes the configured credentials so the operator can audit
         # what was actually detected (vs. what they think they set).
-        assert AuthMethod.MINIMAX_API.value in msg
+        assert AuthMethod.MISTRAL_API.value in msg
 
-    def test_test_profile_empty_high_chain_raises(self) -> None:
-        # MINIMAX_API covers HIGH+MID but not LOW; TEST profile forces every
+    def test_test_profile_empty_low_chain_raises(self) -> None:
+        # MISTRAL_API covers HIGH+MID but not LOW; TEST profile forces every
         # role to LOW → empty chain across the board.
-        creds = Credentials(methods=[AuthMethod.MINIMAX_API])
+        creds = Credentials(methods=[AuthMethod.MISTRAL_API])
         with pytest.raises(ValueError, match="(?i)low"):
             LLMFactory(self.proxy, credentials=creds, profile=ModelProfile.TEST)
 
@@ -864,6 +900,12 @@ class TestLLMFactoryEmptyChainValidation:
         factory = LLMFactory(self.proxy, credentials=creds, profile=ModelProfile.ECO)
         assert factory.get_model("recon").model_name == "openai/gpt-5-nano"
         assert factory.get_model("decepticon").model_name == "openai/gpt-5.5"
+
+    def test_minimax_only_eco_constructs_with_highspeed_low(self) -> None:
+        creds = Credentials(methods=[AuthMethod.MINIMAX_API])
+        factory = LLMFactory(self.proxy, credentials=creds, profile=ModelProfile.ECO)
+        assert factory.get_model("recon").model_name == "minimax/MiniMax-M2.7-highspeed"
+        assert factory.get_model("decepticon").model_name == "minimax/MiniMax-M3"
 
     def test_explicit_mapping_bypasses_validation(self) -> None:
         # When the caller supplies a mapping directly, they own its shape —

@@ -27,7 +27,7 @@ def _prepare_runtime() -> None:
     info = home.stat(follow_symlinks=False)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise SystemExit("LiteLLM HOME must be owned by the runtime user with mode 0700")
-    for key in ("CLAUDE_CODE_CREDENTIALS_PATH", "CODEX_AUTH_PATH"):
+    for key in ("CLAUDE_CODE_CREDENTIALS_PATH", "CODEX_AUTH_PATH", "GROK_AUTH_PATH"):
         value = os.environ.get(key, "")
         if not value:
             continue

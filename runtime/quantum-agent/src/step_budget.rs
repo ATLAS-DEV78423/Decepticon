@@ -6,9 +6,48 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_STEPS: usize = 2000;
 pub const RECURSION_MARGIN: usize = 50;
+const PLANNING_STEPS: usize = 200;
 
-pub fn effective_recursion_limit(budget: usize) -> usize {
-    budget + RECURSION_MARGIN
+/// LangGraph `recursion_limit` for a step budget.
+///
+/// `hooks` is `(per_model, per_run)` counted from a compiled graph. Without
+/// hooks the limit is the wrap-up margin only. With hooks the cap is sized
+/// from the supersteps one model call consumes.
+pub fn effective_recursion_limit(budget: usize, hooks: Option<(usize, usize)>) -> usize {
+    let Some((per_model, per_run)) = hooks else {
+        return budget.saturating_add(RECURSION_MARGIN);
+    };
+    let scaled = budget
+        .saturating_mul(per_model.saturating_add(2))
+        .div_ceil(2)
+        .saturating_add(per_run);
+    scaled.saturating_add(RECURSION_MARGIN.max(per_model.saturating_mul(2).saturating_add(1)))
+}
+
+/// Count compiled hook nodes. The hook is the suffix after the last `.`.
+pub fn hook_node_counts<'a, I>(names: I) -> (usize, usize)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut per_model = 0;
+    let mut per_run = 0;
+    for name in names {
+        match name.rsplit('.').next().unwrap_or(name) {
+            "before_model" | "after_model" => per_model += 1,
+            "before_agent" | "after_agent" => per_run += 1,
+            _ => {}
+        }
+    }
+    (per_model, per_run)
+}
+
+/// Step budget compiled into `graph_id`. Intake has no step budget.
+pub fn compiled_step_budget(graph_id: &str, coordinator: usize) -> Option<usize> {
+    match graph_id {
+        "decepticon" => Some(coordinator),
+        "soundwave" | "autohunt" => Some(PLANNING_STEPS),
+        other => crate::roles::default_step_budget(other),
+    }
 }
 
 pub fn configured_steps(raw: Option<&str>) -> usize {
@@ -54,19 +93,29 @@ impl StepBudgetMiddleware {
                 true,
             ));
         }
-        // Keep the production 50-step runway, but scale it for explicit
-        // small graph limits so a bounded run can still use its tools.
         if let Some((step, stop, recursion_limit)) = graph_position
             && stop > 0
-            && stop.saturating_sub(step) <= (recursion_limit / 4).clamp(4, RECURSION_MARGIN as i64)
         {
             let remaining = stop.saturating_sub(step);
-            return Some((
-                format!(
-                    "[step budget] Graph recursion limit is {remaining} supersteps away. Do not call any more tools. Return your final answer now with the findings and uncertainty collected so far."
-                ),
-                true,
-            ));
+            let runway = (recursion_limit / 4).clamp(4, RECURSION_MARGIN as i64);
+            if remaining <= runway {
+                return Some((
+                    format!(
+                        "[step budget] Graph recursion limit is {remaining} supersteps away. Do not call any more tools. Return your final answer now with the findings and uncertainty collected so far."
+                    ),
+                    true,
+                ));
+            }
+            let usable = (recursion_limit - runway).max(1);
+            let warn_at = runway as f64 + usable as f64 * (1.0 - self.warn_at);
+            if remaining as f64 <= warn_at {
+                return Some((
+                    format!(
+                        "[step budget] {remaining} graph supersteps remain of {recursion_limit} — approaching the hard stop. Conclude the current line of work and move to delivering your result."
+                    ),
+                    false,
+                ));
+            }
         }
         if (steps as f64) >= (self.total as f64 * self.warn_at) {
             return Some((
@@ -136,6 +185,7 @@ mod tests {
         tools: usize,
         tool_choice: Option<Value>,
         graph_note: bool,
+        remain_warn: bool,
     }
 
     struct HeadroomModel(Arc<Mutex<Vec<CapturedCall>>>);
@@ -150,6 +200,9 @@ mod tests {
                 tool_choice: request.bind_kwargs.get("tool_choice").cloned(),
                 graph_note: request.messages.iter().any(|message| {
                     messages::content_text(message).contains("Graph recursion limit")
+                }),
+                remain_warn: request.messages.iter().any(|message| {
+                    messages::content_text(message).contains("graph supersteps remain")
                 }),
             });
             Box::pin(async move {
@@ -177,7 +230,28 @@ mod tests {
         assert_eq!(configured_steps(Some(" 24 ")), 25);
         assert_eq!(configured_steps(Some("-1")), 25);
         assert_eq!(configured_steps(Some(" 80 ")), 80);
-        assert_eq!(effective_recursion_limit(80), 130);
+        assert_eq!(effective_recursion_limit(80, None), 130);
+        assert_eq!(
+            hook_node_counts([
+                "TimeWindowMiddleware.before_model",
+                "SearchCheckpointMiddleware.after_model",
+                "WorkflowMiddleware.before_agent",
+                "model",
+                "tools",
+            ]),
+            (2, 1)
+        );
+        // ceil(2000 * 6 / 2) + 5 + max(50, 9) sizes a 2000-step graph with hooks (4, 5).
+        assert_eq!(effective_recursion_limit(2000, Some((4, 5))), 6055);
+        // ceil(1000 * 4 / 2) + 5 + max(50, 5) sizes a 1000-step graph with hooks (2, 5).
+        assert_eq!(effective_recursion_limit(1000, Some((2, 5))), 2055);
+        assert_eq!(effective_recursion_limit(2000, Some((0, 0))), 2050);
+        assert_eq!(compiled_step_budget("decepticon", 80), Some(80));
+        assert_eq!(compiled_step_budget("recon", 2000), Some(1000));
+        assert_eq!(compiled_step_budget("soundwave", 2000), Some(200));
+        assert_eq!(compiled_step_budget("autohunt", 2000), Some(200));
+        assert_eq!(compiled_step_budget("finding_reporter", 2000), Some(150));
+        assert_eq!(compiled_step_budget("decepticon_intake", 2000), None);
         assert!(StepBudgetMiddleware::new(0, 0.8).is_err());
     }
 
@@ -211,15 +285,41 @@ mod tests {
     }
 
     #[test]
+    fn remaining_supersteps_warn_before_hard_stop() {
+        let budget = StepBudgetMiddleware::new(1000, 0.8).unwrap();
+        let messages = vec![messages::ai("round", None, &[]); 5];
+        assert!(
+            budget
+                .budget_state(&messages, Some((119, 200, 200)))
+                .is_none()
+        );
+        let (note, stop) = budget
+            .budget_state(&messages, Some((121, 200, 200)))
+            .unwrap();
+        assert!(!stop);
+        assert!(note.contains("79 graph supersteps remain of 200"));
+        let (note, stop) = budget
+            .budget_state(&messages, Some((150, 200, 200)))
+            .unwrap();
+        assert!(stop);
+        assert!(note.contains("50 supersteps"));
+    }
+
+    #[test]
     fn graph_headroom_forces_final_answer_before_message_budget() {
         let budget = StepBudgetMiddleware::new(1000, 0.8).unwrap();
         let messages = vec![messages::ai("round", None, &[]); 250];
 
         assert!(
             budget
-                .budget_state(&messages, Some((1000, 1051, 1050)))
+                .budget_state(&messages, Some((800, 1051, 1050)))
                 .is_none()
         );
+        let (warn, stop) = budget
+            .budget_state(&messages, Some((1000, 1051, 1050)))
+            .unwrap();
+        assert!(!stop);
+        assert!(warn.contains("51 graph supersteps remain of 1050"));
         let (note, stop) = budget
             .budget_state(&messages, Some((1001, 1051, 1050)))
             .unwrap();
@@ -295,6 +395,11 @@ mod tests {
         let prior_calls = {
             let recorded = calls.lock().expect("calls");
             assert!(recorded.iter().any(|call| call.tools > 0));
+            assert!(
+                recorded
+                    .iter()
+                    .any(|call| call.remain_warn && call.tools > 0 && !call.graph_note)
+            );
             let final_call = recorded.last().expect("final call");
             assert_eq!(final_call.tools, 0);
             assert_eq!(final_call.tool_choice, None);

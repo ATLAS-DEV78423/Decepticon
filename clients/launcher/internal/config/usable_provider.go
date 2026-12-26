@@ -103,7 +103,7 @@ var oauthProviders = []struct {
 		"COPILOT_TOKENS_PATH", ".config/copilot/tokens.json"},
 	{"grok_oauth", "DECEPTICON_AUTH_GROK",
 		[]string{"GROK_ACCESS_TOKEN", "GROK_SESSION_TOKEN"},
-		"GROK_TOKENS_PATH", ".config/grok/tokens.json"},
+		"GROK_AUTH_PATH", ".grok/auth.json"},
 	{"perplexity_oauth", "DECEPTICON_AUTH_PERPLEXITY",
 		[]string{"PERPLEXITY_ACCESS_TOKEN", "PERPLEXITY_SESSION_TOKEN"},
 		"PERPLEXITY_TOKENS_PATH", ".config/perplexity/tokens.json"},
@@ -360,6 +360,12 @@ func oauthProblem(env map[string]string, homeDir, method, toggle string, tokenEn
 		}
 	} else if jsonCredentialFile(path) {
 		return ""
+	}
+	if method == "grok_oauth" {
+		legacy := credentialFilePath(env, homeDir, "GROK_TOKENS_PATH", ".config/grok/tokens.json")
+		if jsonCredentialFile(legacy) {
+			return ""
+		}
 	}
 	hint := "no credential found"
 	if len(tokenEnvs) > 0 {

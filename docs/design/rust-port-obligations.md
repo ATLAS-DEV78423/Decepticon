@@ -15,49 +15,103 @@ the obligation list; the map and the contract do not close an obligation.
 
 ## Open
 
-### Operator-configurable LLM timeout
+### Telemetry
 
-- Source: #1621, #1823. Python honors `DECEPTICON_LLM_TIMEOUT_SECONDS` (whole
-  request guard) and `DECEPTICON_LLM__TIMEOUT` (transport), and reports only
-  guard expiry as `LLMTimeoutError`.
-- Rust: #1846 reads the same two variables in `llm_timeout.rs` and applies them
-  when the runtime builds an OpenAI-compatible model. Unset values keep a 600 s
-  request deadline and a 120 s transport timeout. Request-deadline expiry is
-  rewritten to `LLM request timed out after N seconds`. The error kind remains
-  `OpenAITimeoutError`; Python raises `LLMTimeoutError`.
-- Closed by: the same environment variables control the Rust request and
-  transport timeouts, and a Rust guard expiry uses the Python timeout message.
-  The remaining gap is the Rust error kind.
+- Source: maintainer decision 2026-12-25 (#1797, #1805). Python emits
+  structural events and, with basic consent, masked trajectory steps, with
+  fail-closed Tier-C scanning. Off ships nothing. A stored `research` value
+  maps to basic.
+- Rust: the event-log path ships structural events and, with basic consent,
+  masked trajectory steps. `research` maps to basic. Off ships nothing.
+  Finding and OPPLAN ground-truth emitters now match the Python
+  `record_finding` and `record_phase` payloads on
+  `validate_workspace_finding` and `update_objective`. The unattached
+  Quantum `validate_finding` tool now emits the same finding payload
+  after a graph persist. Unattached Quantum tools `bounty_scope_check`
+  and `format_bounty_report` now exist in `research/bounty.rs` and match
+  the Python bounty JSON, graph, markdown, and `record_finding` payload.
+  They are not registered on live role inventories. This does not close
+  Telemetry: remaining emitters and gateway-schema verification are
+  still open.
+- Closed by: Rust emits the same event schema under the same consent states and
+  Tier-C scanning, verified against the gateway schema.
+
+## Closed
+
+### Claude OAuth refusal as `content_filter`
+
+- Source: #1456, #1822. The shared LiteLLM handler now reports refusals as
+  `finish_reason: content_filter` with `stop_details`. Maintainer decision:
+  ordinary invoke and stream match Python.
+- Closed by: `runtime/quantum-agent/tests/content_filter_refusal.rs`
+  `ordinary_invoke_and_stream_keep_content_filter_refusal` starts the real
+  `server` binary against a loopback OpenAI mock of a Claude OAuth-style
+  refusal. The mock returns empty assistant content and
+  `finish_reason: content_filter`. A streamed refusal uses a LiteLLM-shaped
+  final chunk with `delta: {}`. `POST /runs/wait` with
+  `assistant_id: decepticon` returns HTTP 200, an empty AI turn, and
+  `finish_reason: content_filter`; the mock sees `stream: false`.
+  `POST /runs/stream` with `stream_mode: ["values", "messages"]` returns
+  HTTP 200, a last `values` AI message that is empty with
+  `finish_reason: content_filter`, and no error event; the mock sees
+  `stream: true`. Neither path raises `ContentFilterFinishReasonError`.
+  Structured parse and HTTP 400 `content_filter` stay out of scope.
 
 ### Windows event log append
 
 - Source: #1747. Python only runs inside Linux containers; the Rust runtime
   runs natively on Windows for the desktop app, so it must provide the event
   log there itself.
-- Rust: `event_log.rs` `open_event_file` returns `Unsupported` on non-unix, so
-  event logging and summaries fail on native Windows.
-- Closed by: link-safe append on Windows (reject reparse points, single link,
-  serialized writes), tested on native Windows.
+- Closed by: `event_log.rs` `open_event_file` on Windows opens with
+  `FILE_FLAG_OPEN_REPARSE_POINT`, then rejects a non-file, a link count other
+  than 1, and `FILE_ATTRIBUTE_REPARSE_POINT`. `append_line` takes `file.lock()`
+  around the write. On native Windows `6c6d52a0`, an independent recheck ran
+  `cargo +1.100 test --locked --lib event_log` and printed `27 passed`. That
+  filter also ran telemetry tests under `event_log` and
+  `proxy_key::tests::refusal_and_event_log_omit_both_keys`. Named reruns passed
+  `symlink_cannot_redirect_event_writes`,
+  `hard_link_cannot_redirect_event_writes`, and
+  `concurrent_writers_leave_complete_json_lines`. The same host printed
+  `6 passed` for `cargo +1.100 test --locked --lib summarization`.
 
-### Telemetry
+### Operator-configurable LLM timeout
 
-- Source: maintainer decision 2026-12-25 (#1797, #1805). Python emits Tier-A
-  events and, with research consent, masked trajectory steps, with fail-closed
-  Tier-C scanning.
-- Rust: no telemetry.
-- Closed by: Rust emits the same event schema under the same consent states and
-  Tier-C scanning, verified against the gateway schema.
+- Source: #1621, #1823. Python honors `DECEPTICON_LLM_TIMEOUT_SECONDS` (whole
+  request guard) and `DECEPTICON_LLM__TIMEOUT` (transport), and reports only
+  guard expiry as `LLMTimeoutError`.
+- Closed by: #1846 reads the same two variables in `llm_timeout.rs`. Unset
+  values keep a 600 s request deadline and a 120 s transport timeout. Quantum
+  owns the whole-request guard. `apply_llm_timeouts` leaves crate
+  `config.timeout` unset and keeps transport on `read_timeout`. Guard expiry
+  raises `LLMTimeoutError` with `LLM request timed out after N seconds`. A
+  transport timeout stays `OpenAITimeoutError`. `provider_failure` treats
+  `LLMTimeoutError` as a fallback trigger. Loopback hold-open checks:
+  request 0.2 s with transport 5 s printed
+  `LLMTimeoutError: LLM request timed out after 0.2 seconds`; request 5 s
+  with transport 0.2 s printed `OpenAITimeoutError: Request timed out.`.
+  `scripts/dev-rust.sh --focused +1.100 test --locked --offline --lib -- llm_timeout run_controls model_override --nocapture`
+  passed 28 tests, including the `LLMTimeoutError` fallback graph test.
 
-### Claude OAuth refusal as `content_filter`
+### Quantum specialist task-return handling
 
-- Source: #1456, #1822. The shared LiteLLM handler now reports refusals as
-  `finish_reason: content_filter` with `stop_details`.
-- Rust: expected to raise `ContentFilterFinishReasonError` on
-  `content_filter`; not yet exercised end to end.
-- Closed by: a Rust run against a refusal response surfaces the content-filter
-  error instead of an empty turn.
+- Source: Python `middleware/search_runtime.py` `_returned` and
+  `middleware/search_evidence.py` `import_specialist_edits`. After every
+  coordinator `task` return, write `search_task_events`, import assigned
+  verifier or reporter finding edits, rematerialize, restore canonical files
+  on a failed or rejected return, record unresolved `search_recovery_events`,
+  refuse the next `task` for `review_required` or `restoration_pending`, and
+  clear unresolved recovery events after a successful `publish_artifacts`.
+- Closed by: PR 1880 merged as `86887c45`. Rust `search::specialist_return`
+  owns that return Command. `SearchCheckpointMiddleware` holds the coordinator
+  `BackendRef`. Focused scripted-model graph tests dispatch specialists with
+  `task_id` and `plan_revision` on an `EngagementBackend` workspace and cover
+  reporter import, verifier attestation import, `review_required`, rejected
+  import restore, status-error restore, failed non-writer restore,
+  `restoration_pending`, recovery clear-out after `publish_artifacts`, child
+  `artifact_registry` drop, and state-backed Command `files`. On `86887c45`,
+  `scripts/dev-rust.sh --focused +1.100 test --locked --offline --lib -- search::specialist_return --nocapture`
+  passed 8 tests. Receipt writing remains later work.
 
-## Closed
 
 ### Quantum search-document publication
 

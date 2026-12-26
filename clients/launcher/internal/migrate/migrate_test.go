@@ -2,8 +2,8 @@ package migrate
 
 import (
 	"os"
-	"strings"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/BitterSecurity/Decepticon/clients/launcher/internal/config"
@@ -89,18 +89,20 @@ func TestRun_InteractiveRunsOnceThenAcked(t *testing.T) {
 }
 
 func TestTelemetryReconsent_Yes(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
 	defer swapConfirm(true)()
 	c := newTestCtx(t, map[string]string{"DECEPTICON_TELEMETRY": "off"}, true)
 	if _, err := applyTelemetryReconsent(c); err != nil {
 		t.Fatalf("applyTelemetryReconsent: %v", err)
 	}
-	assertEnvKey(t, c.EnvPath, "DECEPTICON_TELEMETRY", "research")
-	if c.Env["DECEPTICON_TELEMETRY"] != "research" {
+	assertEnvKey(t, c.EnvPath, "DECEPTICON_TELEMETRY", "basic")
+	if c.Env["DECEPTICON_TELEMETRY"] != "basic" {
 		t.Errorf("in-memory env not updated: %q", c.Env["DECEPTICON_TELEMETRY"])
 	}
 }
 
 func TestTelemetryReconsent_No(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
 	defer swapConfirm(false)()
 	c := newTestCtx(t, map[string]string{"DECEPTICON_TELEMETRY": "off"}, true)
 	if _, err := applyTelemetryReconsent(c); err != nil {
@@ -161,11 +163,8 @@ func TestEnvBackfillStepReflectsIntoEnv(t *testing.T) {
 	}
 }
 
-// Research-tier disclosure sentences every consent surface must show
-// verbatim (whitespace-normalized): this prompt, the Python
-// `decepticon-cli telemetry enable` notice, and TELEMETRY.md.
-var researchDisclosure = []string{
-	"Research telemetry includes the objectives and messages you write.",
+var basicDisclosure = []string{
+	"Basic telemetry includes the objectives and messages you write.",
 	"Masking is best-effort: recognized identifiers become placeholders, " +
 		"a step that still looks like an identifier is dropped, and other " +
 		"names or details in free text can remain.",
@@ -173,7 +172,8 @@ var researchDisclosure = []string{
 
 func normalizeSpace(s string) string { return strings.Join(strings.Fields(s), " ") }
 
-func TestTelemetryReconsent_DisclosesResearchContent(t *testing.T) {
+func TestTelemetryReconsent_DisclosesBasicContent(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
 	var shown string
 	restore := confirm
 	confirm = func(title, desc, _, _ string, _ bool) bool { shown = title + "\n" + desc; return false }
@@ -187,7 +187,7 @@ func TestTelemetryReconsent_DisclosesResearchContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range researchDisclosure {
+	for _, want := range basicDisclosure {
 		if !strings.Contains(normalizeSpace(shown), want) {
 			t.Errorf("consent prompt missing %q:\n%s", want, shown)
 		}
@@ -200,11 +200,8 @@ func TestTelemetryReconsent_DisclosesResearchContent(t *testing.T) {
 	}
 }
 
-// TestRunAll_ExistingUserUpgrade exercises the fully wired path an existing
-// (pre-endpoint) user hits at `decepticon start`: env-backfill adds the
-// telemetry endpoint their .env never had, and the one-time re-consent
-// prompt flips them to research — then never fires again.
 func TestRunAll_ExistingUserUpgrade(t *testing.T) {
+	t.Setenv("DO_NOT_TRACK", "")
 	home := t.TempDir()
 	t.Setenv("DECEPTICON_HOME", home)
 	envPath := filepath.Join(home, ".env")
@@ -231,8 +228,8 @@ func TestRunAll_ExistingUserUpgrade(t *testing.T) {
 	if got["DECEPTICON_TELEMETRY_ENDPOINT"] == "" {
 		t.Error("endpoint not backfilled for existing user")
 	}
-	if got["DECEPTICON_TELEMETRY"] != "research" {
-		t.Errorf("DECEPTICON_TELEMETRY = %q, want research after consent", got["DECEPTICON_TELEMETRY"])
+	if got["DECEPTICON_TELEMETRY"] != "basic" {
+		t.Errorf("DECEPTICON_TELEMETRY = %q, want basic after consent", got["DECEPTICON_TELEMETRY"])
 	}
 	if got["ANTHROPIC_API_KEY"] != "sk-real" {
 		t.Errorf("real key not preserved: %q", got["ANTHROPIC_API_KEY"])

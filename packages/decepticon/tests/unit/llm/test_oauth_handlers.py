@@ -659,3 +659,140 @@ class TestCodexReasoningBody:
     def test_env_effort_override(self, monkeypatch) -> None:
         monkeypatch.setenv("DECEPTICON_GPT_EFFORT", "low")
         assert self._body({})["reasoning"] == {"effort": "low"}
+
+
+class TestGrokCLISubscription:
+    def test_cli_store_prefers_subscription_key(self, tmp_path, monkeypatch) -> None:
+        path = tmp_path / "auth.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "xai::api_key": {"key": "api-key-should-be-skipped", "auth_mode": "api_key"},
+                    "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828": {
+                        "key": "subscription-session",
+                        "refresh_token": "refresh",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                    },
+                }
+            )
+        )
+        monkeypatch.setenv("GROK_AUTH_PATH", str(path))
+        monkeypatch.delenv("GROK_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("GROK_SESSION_TOKEN", raising=False)
+        grok._cli_auth_cache.invalidate()
+        grok._refreshed_cli = None
+        assert grok.get_grok_access_token() == "subscription-session"
+
+    def _expired_store(self, tmp_path, monkeypatch) -> None:
+        path = tmp_path / "auth.json"
+        entry = {"key": "old", "refresh_token": "r1", "expires_at": "2000-01-01T00:00:00Z"}
+        path.write_text(json.dumps({grok.GROK_CLI_SCOPE: entry}))
+        monkeypatch.setenv("GROK_AUTH_PATH", str(path))
+        monkeypatch.delenv("GROK_ACCESS_TOKEN", raising=False)
+        monkeypatch.delenv("GROK_SESSION_TOKEN", raising=False)
+        # Stands in for the read-only mount.
+        monkeypatch.setattr(grok, "write_json_atomic", lambda *_args: False)
+        monkeypatch.setattr(grok, "_refreshed_cli", None)
+        monkeypatch.setattr(grok, "_refreshed_from", None)
+        grok._cli_auth_cache.invalidate()
+
+    def test_forced_refresh_uses_the_rotated_token(self, tmp_path, monkeypatch) -> None:
+        self._expired_store(tmp_path, monkeypatch)
+        sent: list[str] = []
+
+        def fake_refresh(_url: str, payload: dict[str, str], **_kwargs: Any) -> dict[str, Any]:
+            sent.append(payload["refresh_token"])
+            return {"access_token": "new", "refresh_token": "r2", "expires_in": 3600}
+
+        monkeypatch.setattr(grok, "oauth_refresh_request", fake_refresh)
+        grok.get_grok_access_token()
+        grok.get_grok_access_token(force_refresh=True)
+        assert sent == ["r1", "r2"]
+
+    def test_intervening_get_keeps_the_rotated_refresh_token(self, tmp_path, monkeypatch) -> None:
+        self._expired_store(tmp_path, monkeypatch)
+        sent: list[str] = []
+        issued = {"n": 1}
+
+        def fake_refresh(_url: str, payload: dict[str, str], **_kwargs: Any) -> dict[str, Any]:
+            sent.append(payload["refresh_token"])
+            issued["n"] += 1
+            n = issued["n"]
+            return {"access_token": f"a{n}", "refresh_token": f"r{n}", "expires_in": 3600}
+
+        monkeypatch.setattr(grok, "oauth_refresh_request", fake_refresh)
+        grok.get_grok_access_token()
+        grok.get_grok_access_token()
+        grok.get_grok_access_token(force_refresh=True)
+        assert sent == ["r1", "r2"]
+
+    def test_failed_cli_refresh_falls_back_to_env_token(self, tmp_path, monkeypatch) -> None:
+        self._expired_store(tmp_path, monkeypatch)
+        monkeypatch.setenv("GROK_ACCESS_TOKEN", "from-env")
+
+        def reject(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            raise grok.litellm.AuthenticationError(
+                message="invalid_grant", model="grok-sub", llm_provider="grok-sub"
+            )
+
+        monkeypatch.setattr(grok, "oauth_refresh_request", reject)
+        assert grok.get_grok_access_token() == "from-env"
+
+    def test_proxy_request_uses_cli_headers_and_stream(self, monkeypatch) -> None:
+        captured: dict[str, Any] = {}
+
+        def fake_post(url: str, **kwargs: Any) -> Any:
+            captured["url"] = url
+            captured["headers"] = kwargs.get("headers")
+            captured["json"] = kwargs.get("json")
+            return _ParseResp(
+                200,
+                {
+                    "id": "chatcmpl-test",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {},
+                },
+            )
+
+        class _ModelResponse:
+            def __init__(self, **kwargs: Any) -> None:
+                self.__dict__.update(kwargs)
+
+        monkeypatch.setattr(grok, "get_grok_access_token", lambda force_refresh=False: "session")
+        monkeypatch.setattr(grok, "_http_post", fake_post)
+        monkeypatch.setattr(grok, "ModelResponse", _ModelResponse)
+        monkeypatch.setattr(
+            grok,
+            "with_retry_on_401",
+            lambda send, **k: send(False),
+        )
+        grok.grok_sub_handler_instance.completion(
+            model="grok-sub/grok-4.3",
+            messages=[{"role": "user", "content": "hi"}],
+            api_base="https://api.x.ai",
+        )
+        assert captured["url"] == "https://cli-chat-proxy.grok.com/v1/chat/completions"
+        assert captured["headers"]["X-XAI-Token-Auth"] == "xai-grok-cli"
+        assert captured["headers"]["x-grok-model-override"] == "grok-4.3"
+        assert captured["json"]["stream"] is True
+        assert "api.x.ai" not in captured["url"]
+
+    def test_stream_chunks_assemble_text(self) -> None:
+        payload = grok._completion_from_sse(
+            "\n".join(
+                [
+                    'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Hel"}}]}',
+                    'data: {"choices":[{"delta":{"content":"lo"},"finish_reason":"stop"}]}',
+                    "data: [DONE]",
+                ]
+            ),
+            "grok-4.3",
+            200,
+        )
+        assert payload["choices"][0]["message"]["content"] == "Hello"

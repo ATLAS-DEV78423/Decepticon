@@ -354,6 +354,7 @@ func runStartMode(cmd *cobra.Command, args []string, existingEngagement string, 
 		ui.Warning("Could not resolve home directory; skipping host credential mounts: " + homeErr.Error())
 		_ = os.Setenv("CLAUDE_CREDENTIALS_VOLUME", credentialFallback)
 		_ = os.Setenv("CODEX_AUTH_VOLUME", credentialFallback)
+		_ = os.Setenv("GROK_AUTH_VOLUME", credentialFallback)
 	} else {
 		credsPath := filepath.Join(userHome, ".claude", ".credentials.json")
 		if _, statErr := os.Stat(credsPath); statErr == nil && (desktopRuntime == nil || desktopRuntime.provider == "claude_code") {
@@ -370,6 +371,13 @@ func runStartMode(cmd *cobra.Command, args []string, existingEngagement string, 
 			_ = os.Setenv("CODEX_AUTH_VOLUME", codexAuthPath)
 		} else {
 			_ = os.Setenv("CODEX_AUTH_VOLUME", credentialFallback)
+		}
+
+		grokAuthPath := filepath.Join(userHome, ".grok", "auth.json")
+		if _, statErr := os.Stat(grokAuthPath); statErr == nil && (desktopRuntime == nil || desktopRuntime.provider == "grok") {
+			_ = os.Setenv("GROK_AUTH_VOLUME", grokAuthPath)
+		} else {
+			_ = os.Setenv("GROK_AUTH_VOLUME", credentialFallback)
 		}
 	}
 

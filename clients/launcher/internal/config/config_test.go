@@ -260,6 +260,9 @@ func TestValidateAuth_OAuthSubscriptions(t *testing.T) {
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir reads USERPROFILE
 			env := map[string]string{c.toggle: "true", c.envName: "anything-not-empty"}
+			if c.toggle == "DECEPTICON_AUTH_GEMINI" || c.toggle == "DECEPTICON_AUTH_GROK" || c.toggle == "DECEPTICON_AUTH_PERPLEXITY" {
+				env["DECEPTICON_MODEL_PROFILE"] = "max"
+			}
 			if err := ValidateAuth(env); err != nil {
 				t.Errorf("expected env-token to satisfy %s: %v", c.toggle, err)
 			}
@@ -276,6 +279,9 @@ func TestValidateAuth_OAuthSubscriptions(t *testing.T) {
 				t.Fatal(err)
 			}
 			env := map[string]string{c.toggle: "true"}
+			if c.toggle == "DECEPTICON_AUTH_GEMINI" || c.toggle == "DECEPTICON_AUTH_GROK" || c.toggle == "DECEPTICON_AUTH_PERPLEXITY" {
+				env["DECEPTICON_MODEL_PROFILE"] = "max"
+			}
 			if err := ValidateAuth(env); err != nil {
 				t.Errorf("expected tokens.json to satisfy %s: %v", c.toggle, err)
 			}
@@ -321,6 +327,26 @@ func TestValidateAuth_ChatGPTNativeOAuth(t *testing.T) {
 		env := map[string]string{"DECEPTICON_AUTH_CHATGPT": "true"}
 		if err := ValidateAuth(env); err != nil {
 			t.Errorf("expected auth.json to satisfy ChatGPT OAuth: %v", err)
+		}
+	})
+}
+
+func TestValidateAuth_GrokCLIAuth(t *testing.T) {
+	t.Run("cli auth.json satisfies", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		dir := filepath.Join(home, ".grok")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := `{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"tok"}}`
+		if err := os.WriteFile(filepath.Join(dir, "auth.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env := map[string]string{"DECEPTICON_AUTH_GROK": "true", "DECEPTICON_MODEL_PROFILE": "max"}
+		if err := ValidateAuth(env); err != nil {
+			t.Errorf("expected Grok CLI auth.json to satisfy SuperGrok: %v", err)
 		}
 	})
 }
@@ -494,18 +520,16 @@ DECEPTICON_MODEL_PROFILE=eco
 }
 
 func TestTelemetryConsentWritesEnv(t *testing.T) {
-	// The onboard wizard writes the telemetry consent choice via the embedded
-	// env.example. Verify the key is in the template and the choice lands.
 	out := filepath.Join(t.TempDir(), ".env")
-	if err := WriteEnvFromEmbed(out, map[string]string{"DECEPTICON_TELEMETRY": "research"}); err != nil {
+	if err := WriteEnvFromEmbed(out, map[string]string{"DECEPTICON_TELEMETRY": "basic"}); err != nil {
 		t.Fatalf("WriteEnvFromEmbed() error: %v", err)
 	}
 	env, err := LoadEnv(out)
 	if err != nil {
 		t.Fatalf("LoadEnv() error: %v", err)
 	}
-	if env["DECEPTICON_TELEMETRY"] != "research" {
-		t.Errorf("DECEPTICON_TELEMETRY = %q, want %q", env["DECEPTICON_TELEMETRY"], "research")
+	if env["DECEPTICON_TELEMETRY"] != "basic" {
+		t.Errorf("DECEPTICON_TELEMETRY = %q, want %q", env["DECEPTICON_TELEMETRY"], "basic")
 	}
 	if _, ok := env["DECEPTICON_TELEMETRY_ENDPOINT"]; !ok {
 		t.Error("DECEPTICON_TELEMETRY_ENDPOINT missing from embedded template")
@@ -587,7 +611,7 @@ func TestSetEnvKey(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 	// Replace an existing key.
-	if err := SetEnvKey(out, "DECEPTICON_TELEMETRY", "research"); err != nil {
+	if err := SetEnvKey(out, "DECEPTICON_TELEMETRY", "basic"); err != nil {
 		t.Fatalf("SetEnvKey replace: %v", err)
 	}
 	// Append a missing key.
@@ -598,8 +622,8 @@ func TestSetEnvKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadEnv: %v", err)
 	}
-	if env["DECEPTICON_TELEMETRY"] != "research" {
-		t.Errorf("DECEPTICON_TELEMETRY = %q, want research", env["DECEPTICON_TELEMETRY"])
+	if env["DECEPTICON_TELEMETRY"] != "basic" {
+		t.Errorf("DECEPTICON_TELEMETRY = %q, want basic", env["DECEPTICON_TELEMETRY"])
 	}
 	if env["NEW_KEY"] != "val" {
 		t.Errorf("NEW_KEY = %q, want val", env["NEW_KEY"])

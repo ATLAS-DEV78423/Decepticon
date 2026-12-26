@@ -5,7 +5,9 @@ use decepticon_quantum_runtime::opscontrol::{self, OpsClient, OpsNotificationMid
 use decepticon_quantum_runtime::{
     AgentBuild,
     agent::{intake, prompt},
+    assistant_limits,
     bash::admitted_bash_tools,
+    blue,
     browser::admitted_browser_tools,
     build_agent, build_autohunt_agent, dc_v1,
     engagement_backend::EngagementBackend,
@@ -115,6 +117,27 @@ fn openshell_graph_tools() -> Result<Option<OpenShellGraphTools>, String> {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("provenance") {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|_| {
+                eprintln!("model route runtime is unavailable");
+                std::process::exit(1);
+            });
+        match runtime.block_on(decepticon_quantum_runtime::model_provenance::capture_line(
+            &|key| std::env::var(key).ok(),
+        )) {
+            Ok(line) => {
+                println!("{line}");
+                std::process::exit(0);
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let step_limit =
         step_budget::configured_steps(std::env::var("DECEPTICON_RECURSION_LIMIT").ok().as_deref());
     // Quantum API reads this process default for runs without an explicit
@@ -122,7 +145,7 @@ fn main() {
     unsafe {
         std::env::set_var(
             "QUANTUM_AGENT_DEFAULT_RECURSION_LIMIT",
-            step_budget::effective_recursion_limit(step_limit).to_string(),
+            step_budget::effective_recursion_limit(step_limit, None).to_string(),
         );
     }
     let healthcheck = std::env::args().nth(1).as_deref() == Some("healthcheck");
@@ -139,6 +162,7 @@ fn main() {
     quantum_agent_api::launch::main_with(move |setup: &mut Setup| {
         let selected = selected_runtime_bundles()?;
         let route = route?;
+        let blue = blue::BlueEnable::from_env()?;
         let base_url = route.base_url;
         let key_file = route.key_file;
         let assignments = Arc::new(route.assignments);
@@ -292,6 +316,20 @@ fn main() {
                 .unwrap_or_default();
             #[cfg(not(unix))]
             let ops_tools = Vec::new();
+            let extra_subagents = match &blue {
+                blue::BlueEnable::On { model_name } => {
+                    match blue::compile_subagent(&assignments, &template, model_name) {
+                        Ok(subagent) => vec![subagent],
+                        Err(error) => {
+                            eprintln!(
+                                "Blue subagent factory failed for {model_name}; leaving the Red graph running: {error}"
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+                blue::BlueEnable::Off => Vec::new(),
+            };
             let coordinator = CoordinatorEnvironment {
                 specialists: specialist_environment.clone(),
                 model,
@@ -302,8 +340,18 @@ fn main() {
                 step_limit,
                 ops_tools,
                 ops_notification,
+                extra_subagents,
             };
             setup.graph("decepticon", move || coordinator.build())?;
+        }
+        if let blue::BlueEnable::On { model_name } = &blue {
+            let autobot_assignments = assignments.clone();
+            let autobot_template = template.clone();
+            let autobot_model = model_name.clone();
+            setup.graph(blue::GRAPH_ID, move || {
+                blue::build_graph(&autobot_assignments, &autobot_template, &autobot_model)
+            })?;
+            setup.describe(blue::GRAPH_ID, blue::SUBAGENT_DESCRIPTION);
         }
         if selected.plugins {
             for spec in roles::for_parent(&roster.specs, "vulnresearch", &["plugins"]) {
@@ -316,9 +364,14 @@ fn main() {
             let environment = specialist_environment.clone();
             setup.graph("vulnresearch", move || environment.build_vulnresearch())?;
         }
+        let mut limits = assistant_limits::graph_limits(&setup.graphs, step_limit);
+        if setup.graphs.ids().iter().any(|id| id == blue::GRAPH_ID) {
+            limits.insert(blue::GRAPH_ID.into(), blue::RECURSION_LIMIT);
+        }
         setup.routes(
             operator_api::routes(setup.graphs.ids()).merge(dc_v1::routes(dc_v1::loopback_base())),
         );
+        assistant_limits::spawn_seed(limits);
         Ok(())
     });
 }

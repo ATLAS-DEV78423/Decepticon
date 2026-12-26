@@ -118,7 +118,8 @@
     "minimax_api": {
       "models": {
         "high": "minimax/MiniMax-M3",
-        "mid": "minimax/MiniMax-M2.7-highspeed"
+        "mid": "minimax/MiniMax-M2.7-highspeed",
+        "low": "minimax/MiniMax-M2.7-highspeed"
       },
       "key_env": "MINIMAX_API_KEY",
       "oauth_flag": null,
@@ -281,6 +282,10 @@
       "oauth_flag": "DECEPTICON_AUTH_GROK",
       "prefixes": [],
       "oauth_paths": [
+        [
+          "GROK_AUTH_PATH",
+          "~/.grok/auth.json"
+        ],
         [
           "GROK_TOKENS_PATH",
           "~/.config/grok/tokens.json"
@@ -709,6 +714,10 @@
       "temperature": 0.2
     },
     "blue_cell": {
+      "tier": "mid",
+      "temperature": 0.2
+    },
+    "autobot": {
       "tier": "mid",
       "temperature": 0.2
     },

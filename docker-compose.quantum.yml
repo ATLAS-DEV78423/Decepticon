@@ -1,5 +1,6 @@
-# Opt-in local preview of the Rust Quantum Agent runtime. The default stack
-# still uses the Python LangGraph image until parity and migration are verified.
+# Compatibility overlay for the Quantum Agent runtime. Default Compose now
+# starts the same production process. This file still overrides UID, networks,
+# and the preview command used by older preview workflows.
 services:
   quantum-db-init:
     image: postgres:17-alpine
@@ -79,6 +80,7 @@ services:
       DECEPTICON_MODEL_AD_OPERATOR: ${DECEPTICON_MODEL_AD_OPERATOR:-}
       DECEPTICON_MODEL_ANALYST: ${DECEPTICON_MODEL_ANALYST:-}
       DECEPTICON_MODEL_AUTOHUNT: ${DECEPTICON_MODEL_AUTOHUNT:-}
+      DECEPTICON_MODEL_AUTOBOT: ${DECEPTICON_MODEL_AUTOBOT:-}
       DECEPTICON_MODEL_BLUE_CELL: ${DECEPTICON_MODEL_BLUE_CELL:-}
       DECEPTICON_MODEL_CLOUD_HUNTER: ${DECEPTICON_MODEL_CLOUD_HUNTER:-}
       DECEPTICON_MODEL_CONTRACT_AUDITOR: ${DECEPTICON_MODEL_CONTRACT_AUDITOR:-}
@@ -106,6 +108,11 @@ services:
       DECEPTICON_LANGUAGE: ${DECEPTICON_LANGUAGE:-en}
       DECEPTICON_BROWSER_PROVIDER: ${DECEPTICON_BROWSER_PROVIDER:-obscura}
       DECEPTICON_RUNTIME_ENGAGEMENT: ${DECEPTICON_RUNTIME_ENGAGEMENT:-}
+      DECEPTICON_ENABLE_BLUE: ${DECEPTICON_ENABLE_BLUE:-0}
+      DECEPTICON_BLUE_MODEL: ${DECEPTICON_BLUE_MODEL:-}
+      AUTOBOT_MODEL: ${AUTOBOT_MODEL:-}
+      BLUE_SENSOR_URL: http://blue-receiver:8082
+      BLUE_MONITOR_URL: http://blue-monitor:8085
       DECEPTICON_NEO4J_URI: bolt://neo4j:7687
       DECEPTICON_NEO4J_USER: neo4j
       DECEPTICON_NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD is required - set it in .env (decepticon onboard generates installation secrets)}
@@ -144,7 +151,12 @@ services:
     user: ${DECEPTICON_QUANTUM_UID:?set the host UID}:${DECEPTICON_QUANTUM_GID:?set the host GID}
     environment: !override {}
     healthcheck:
-      disable: true
+      test: ["CMD-SHELL", "tr '\\0' ' ' < /proc/1/cmdline | grep -q decepticon-time-window-resume"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 2s
 
 secrets:
   decepticon_litellm_key:

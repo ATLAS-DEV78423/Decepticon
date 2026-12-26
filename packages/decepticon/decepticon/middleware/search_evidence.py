@@ -141,7 +141,13 @@ def evidence_hashes(draft: ArtifactDraft, backend: BackendProtocol) -> dict[str,
                 paths.append(str(item["path"]))
     hashes: dict[str, str] = {}
     for path in dict.fromkeys(paths):
-        relative = evidence_path(path)
+        try:
+            relative = evidence_path(path)
+        except ValueError as error:
+            # ValueError would escape every caller's (ArtifactError,
+            # ValidationError) handling and abort the whole run; an
+            # uncommitted evidence reference is a rejected draft edit.
+            raise ArtifactError(f"evidence reference {path!r}: {error}") from error
         response = backend.download_files(["/workspace/" + relative])
         if len(response) != 1 or response[0].error or response[0].content is None:
             raise ArtifactError(f"Missing exact evidence bytes: {relative}")

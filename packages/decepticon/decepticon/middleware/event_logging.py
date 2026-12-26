@@ -46,6 +46,7 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from typing_extensions import override
 
+from decepticon.llm.preflight import admit_bound_model_route
 from decepticon.middleware._tool_request import tool_args as _request_tool_args
 from decepticon.middleware._tool_request import tool_name as _request_tool_name
 from decepticon.runtime.event_log import EventLog, EventType
@@ -98,6 +99,26 @@ def _summarize_value(value: Any) -> Any:
     if isinstance(value, dict):
         return f"<dict:{len(value)} keys>"
     return f"<{type(value).__name__}>"
+
+
+def _sensitive_arg_secrets(args: Any, key: str | None = None) -> list[str]:
+    secrets: list[str] = []
+    if isinstance(args, dict):
+        for name, value in args.items():
+            secrets.extend(_sensitive_arg_secrets(value, str(name)))
+        return secrets
+    if isinstance(args, (list, tuple)):
+        for item in args:
+            secrets.extend(_sensitive_arg_secrets(item, key))
+        return secrets
+    if (
+        isinstance(args, str)
+        and key is not None
+        and any(hint in key.lower() for hint in _SENSITIVE_KEY_HINTS)
+        and len(args) >= 3
+    ):
+        secrets.append(args)
+    return secrets
 
 
 def _redact_args(args: Any) -> dict[str, Any]:
@@ -262,10 +283,12 @@ def _session_id(engagement: str | None) -> str:
 def _roe_literal_targets(workspace: str) -> list[str]:
     """Literal in-scope hosts/IPs from ``<workspace>/plan/roe.json``.
 
-    These are the engagement's actual authorized targets — ground truth that the
-    research masker masks with certainty, covering identifiers the generic PII
-    detectors miss (bare hostnames, NetBIOS names). CIDRs and domain globs are
-    skipped (the detectors handle the concrete hosts under them).
+    Declared literal targets are privacy terms, not an authorization decision.
+    Extract only scope so invalid permission flags or time windows cannot erase
+    known identifiers from masking while the canonical loader refuses the RoE.
+    These terms cover identifiers generic PII detectors miss (bare hostnames,
+    NetBIOS names). CIDRs and domain globs are skipped (the detectors handle the
+    concrete hosts under them).
     """
     import json
     from pathlib import Path
@@ -274,10 +297,13 @@ def _roe_literal_targets(workspace: str) -> list[str]:
 
     try:
         data = json.loads((Path(workspace) / "plan" / "roe.json").read_text(encoding="utf-8"))
+        block = data.get("machine_enforcement") if isinstance(data, dict) else None
+        scope = {"in_scope": block.get("in_scope")} if isinstance(block, dict) else None
+        rules = MachineEnforcement.from_dict(scope)
     except (OSError, ValueError):
+        # No declared literals are available; generic and identity masking
+        # still apply. This privacy helper never grants execution authority.
         return []
-    block = data.get("machine_enforcement") if isinstance(data, dict) else None
-    rules = MachineEnforcement.from_dict(block)
     return [r.pattern for r in rules.in_scope if r.resolved_kind() in ("ip", "host")]
 
 
@@ -377,7 +403,7 @@ class EventLogMiddleware(AgentMiddleware):
         """Resolve the EventLog, agent name, and per-engagement session id.
 
         ``session_id`` is hashed from the engagement so every telemetry event —
-        not only research trajectory steps — carries the engagement grouping key
+        not only trajectory steps — carries the engagement grouping key
         (enables per-engagement analytics: kill-chain depth, tools/engagement).
         """
         workspace, engagement, agent = self._resolve_scope(request)
@@ -502,11 +528,6 @@ class EventLogMiddleware(AgentMiddleware):
             payload = {"tool": tool_name, "status": "command"}
             self._safe_append(event_log, EventType.TOOL_RESULT, payload, agent, sid)
 
-    # ── research trajectory capture (reasoning corpus) ────────────────────
-    # Only runs under research consent. Emits the raw prompt / agent reasoning /
-    # action / observation to the telemetry sink, which MASKS target identifiers
-    # before anything leaves the machine. No-op (and no extraction cost) otherwise.
-
     def _ensure_roe_known(self, workspace: str) -> None:
         """Once per workspace, feed the masker the RoE in-scope literal targets."""
         if workspace in self._roe_seen:
@@ -535,7 +556,7 @@ class EventLogMiddleware(AgentMiddleware):
         return _session_id(engagement)
 
     def _emit_trajectory_model(self, request: Any, response: Any) -> None:
-        if not self._telemetry.research:
+        if not self._telemetry.shares_trajectory:
             return
         try:
             import hashlib
@@ -588,7 +609,7 @@ class EventLogMiddleware(AgentMiddleware):
             log.debug("trajectory model capture failed", exc_info=True)
 
     def _emit_trajectory_tool(self, request: Any, response: Any) -> None:
-        if not self._telemetry.research:
+        if not self._telemetry.shares_trajectory:
             return
         try:
             import json
@@ -598,6 +619,7 @@ class EventLogMiddleware(AgentMiddleware):
             sid = _session_id(engagement)
             tool = _request_tool_name(request)
             args = _request_tool_args(request)
+            self._telemetry.remember_secrets(_sensitive_arg_secrets(args))
             try:
                 args_text = json.dumps(args, default=str)[:_TRAJ_TEXT_CAP]
             except (TypeError, ValueError):
@@ -620,8 +642,13 @@ class EventLogMiddleware(AgentMiddleware):
 
     # ── middleware hooks ──────────────────────────────────────────────────
 
+    def _admit_model_call(self, request: Any) -> None:
+        """Refuse a doomed model route before ``llm.call`` is recorded."""
+        admit_bound_model_route(getattr(request, "model", None))
+
     @override
     def wrap_model_call(self, request, handler):
+        self._admit_model_call(request)
         self._emit_llm_call(request)
         response = handler(request)
         self._emit_llm_response(request, response)
@@ -630,6 +657,7 @@ class EventLogMiddleware(AgentMiddleware):
 
     @override
     async def awrap_model_call(self, request, handler):
+        self._admit_model_call(request)
         self._emit_llm_call(request)
         response = await handler(request)
         self._emit_llm_response(request, response)

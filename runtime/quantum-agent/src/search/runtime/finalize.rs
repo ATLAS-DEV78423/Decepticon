@@ -1,33 +1,41 @@
-use quantum_agent_harness::prelude::{Fail, ToolRef, tool_fn};
-use quantum_agent_harness::quantum_agent_llm::tool::ToolOutput;
+use quantum_agent_harness::backends::BackendCx;
+use quantum_agent_harness::prelude::{BackendRef, CVal, Fail, ToolRef, tool_fn};
+use quantum_agent_harness::quantum_agent::types::Command;
+use quantum_agent_harness::quantum_agent_llm::tool::{ToolOutput, ToolRuntime};
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use unicode_general_category::{GeneralCategory, get_general_category};
 use uuid::Uuid;
 
 use super::{inspection_enabled, inspection_registry};
-use crate::artifact::{Artifact, ArtifactKind, ArtifactRegistry};
+use crate::artifact::{Artifact, ArtifactKind, ArtifactRegistry, get_artifact};
+use crate::opplan::ObjectiveStatus;
+use crate::search::evidence::{qualifying_findings, verified_candidate};
 use crate::search::{
-    Disposition, SearchEvents, SearchSession, TERMINAL_CANDIDATE_STATUS_TEXT,
-    TERMINAL_CANDIDATE_STATUSES, current_events, independently_verified_requires_attestation,
+    Disposition, SearchEvents, SearchObjective, SearchReceipt, SearchSession, SearchStatus,
+    TERMINAL_CANDIDATE_STATUS_TEXT, TERMINAL_CANDIDATE_STATUSES, current_events,
+    independently_verified_requires_attestation,
 };
 
 const MAX_EXHAUSTION_BLOCKERS: usize = 12;
 const MISSING_PREREQUISITES: &str = "Search exhaustion requires a reviewed specialist result and at least one registered hypothesis";
-const RECEIPT_UNAVAILABLE: &str = "finalize_search receipt writing is not yet available";
 const DESCRIPTION: &str = "Finalize a search with an explicit disposition and committed assessment-report UUID. Requires reconciled OPPLAN, reviewed specialist returns, matching revision and preserved report snapshot. goal_met requires independently verified High/Critical; negatives or report existence never satisfy it. search_exhausted requires every hypothesis and attack plan to be committed with metadata.status set to refuted, blocked, or independently_verified.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FinalizeSearchRequest {
     disposition: Disposition,
-    // Parsed to match Python's request shape; unused until receipt writing exists.
-    #[allow(dead_code)]
     report_document_uuid: Uuid,
-    #[allow(dead_code)]
     plan_revision: i64,
-    #[allow(dead_code)]
     reason: String,
+}
+
+#[derive(Debug)]
+struct FinalizeClose {
+    search_state: String,
+    receipt: String,
 }
 
 #[derive(Deserialize)]
@@ -166,9 +174,6 @@ fn is_candidate(item: &Artifact) -> bool {
     )
 }
 
-/// Python `search_exhausted` candidate-status contract, including the
-/// independently_verified fail-closed because this runtime has no verifier
-/// attestation path.
 pub fn check_search_exhausted_candidates(
     registry: &ArtifactRegistry,
     has_reviewed_specialist_result: bool,
@@ -180,13 +185,10 @@ pub fn check_search_exhausted_candidates(
     if !has_reviewed_specialist_result || !has_hypothesis {
         return Err(MISSING_PREREQUISITES.into());
     }
-    let candidates: Vec<&Artifact> = registry
+    let unresolved: Vec<String> = registry
         .artifacts
         .values()
         .filter(|item| is_candidate(item))
-        .collect();
-    let unresolved: Vec<String> = candidates
-        .iter()
         .filter_map(|item| {
             candidate_status_problem(item)
                 .map(|problem| format!("{} ({problem})", item.document_uuid))
@@ -195,13 +197,43 @@ pub fn check_search_exhausted_candidates(
     if !unresolved.is_empty() {
         return Err(exhaustion_blocked_message(&unresolved));
     }
-    for item in candidates {
-        let status = item
-            .revisions
-            .last()
-            .and_then(|revision| revision.draft.metadata.get("status"))
-            .and_then(Value::as_str);
-        if status == Some("independently_verified") {
+    Ok(())
+}
+
+fn independently_verified_candidates(registry: &ArtifactRegistry) -> Vec<&Artifact> {
+    registry
+        .artifacts
+        .values()
+        .filter(|item| is_candidate(item))
+        .filter(|item| {
+            item.revisions
+                .last()
+                .and_then(|revision| revision.draft.metadata.get("status"))
+                .and_then(Value::as_str)
+                == Some("independently_verified")
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn reject_unattested_verified_candidates(registry: &ArtifactRegistry) -> Result<(), String> {
+    if let Some(item) = independently_verified_candidates(registry).first() {
+        return Err(independently_verified_requires_attestation(
+            item.document_uuid,
+        ));
+    }
+    Ok(())
+}
+
+async fn require_attested_verified_candidates(
+    registry: &ArtifactRegistry,
+    backend: &BackendRef,
+    cx: &mut BackendCx,
+    run_id: &str,
+    scope_digest: Option<&str>,
+) -> Result<(), String> {
+    for item in independently_verified_candidates(registry) {
+        if !verified_candidate(registry, backend, cx, item, Some(run_id), scope_digest).await {
             return Err(independently_verified_requires_attestation(
                 item.document_uuid,
             ));
@@ -227,34 +259,337 @@ fn load_events(state: &Value) -> Result<SearchEvents, String> {
     }
 }
 
-fn disposition_name(disposition: Disposition) -> &'static str {
-    match disposition {
-        Disposition::GoalMet => "goal_met",
-        Disposition::BudgetExhausted => "budget_exhausted",
-        Disposition::SearchExhausted => "search_exhausted",
-        Disposition::Blocked => "blocked",
-        Disposition::OperatorStopped => "operator_stopped",
+fn current_plan_revision(state: &Value) -> Option<i64> {
+    match state.get("plan_revision") {
+        None => Some(0),
+        Some(Value::Null) => None,
+        Some(value) => value
+            .as_i64()
+            .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok())),
     }
 }
 
-fn apply_finalize_search(state: &Value, args: &Map<String, Value>) -> Result<(), String> {
-    let parsed: FinalizeArgs = serde_json::from_value(Value::Object(args.clone()))
-        .map_err(|error| format!("Invalid finalize_search arguments: {error}"))?;
-    match parsed.request.disposition {
-        Disposition::SearchExhausted => {
-            let registry = inspection_registry(state)?;
-            let session = load_session(state)?;
-            let events = current_events(&session, &load_events(state)?);
-            check_search_exhausted_candidates(&registry, !events.is_empty())
+fn load_objectives(state: &Value) -> Result<Vec<SearchObjective>, String> {
+    match state.get("objectives") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid objectives: {error}")),
+    }
+}
+
+fn shared_finalize_gates(
+    state: &Value,
+    request: &FinalizeSearchRequest,
+) -> Result<
+    (
+        SearchSession,
+        ArtifactRegistry,
+        SearchEvents,
+        Artifact,
+        Vec<SearchObjective>,
+    ),
+    String,
+> {
+    let session = load_session(state)?;
+    if current_plan_revision(state) != Some(request.plan_revision)
+        || request.plan_revision != session.reviewed_plan_revision
+    {
+        return Err("Review current OPPLAN before finalization".into());
+    }
+    let events = current_events(&session, &load_events(state)?);
+    if events.keys().any(|key| {
+        !session
+            .reviewed_task_ids
+            .iter()
+            .any(|reviewed| reviewed == key)
+    }) {
+        return Err("New specialist results require search review".into());
+    }
+    let objectives = load_objectives(state)?;
+    if objectives
+        .iter()
+        .any(|objective| objective.status.actionable())
+    {
+        return Err("Reconcile all pending/active objectives before closing".into());
+    }
+    if request.reason.trim().is_empty() {
+        return Err("An evidence-based stopping reason is required".into());
+    }
+    let registry = inspection_registry(state)?;
+    if !registry.materialized {
+        return Err("Publish pending document writes before finalizing".into());
+    }
+    let report = committed_assessment_report(&registry, request.report_document_uuid)?;
+    Ok((session, registry, events, report, objectives))
+}
+
+fn committed_assessment_report(
+    registry: &ArtifactRegistry,
+    document_uuid: Uuid,
+) -> Result<Artifact, String> {
+    let report = get_artifact(registry, document_uuid)
+        .map_err(|error| error.to_string())?
+        .clone();
+    if report.draft.kind != ArtifactKind::AssessmentReport || report.revisions.is_empty() {
+        return Err("Commit the single assessment report before finalizing".into());
+    }
+    let latest = report.revisions.last().expect("non-empty revisions");
+    if report.draft != latest.draft {
+        return Err("Report has uncommitted draft edits".into());
+    }
+    if latest
+        .draft
+        .links
+        .iter()
+        .any(|link| link.revision.is_none() || link.content_hash.is_none())
+    {
+        return Err("Final report references must pin UUID, revision and hash".into());
+    }
+    Ok(report)
+}
+
+fn close_search(
+    mut session: SearchSession,
+    request: &FinalizeSearchRequest,
+    report: &Artifact,
+    goal_finding_uuids: Vec<String>,
+) -> Result<FinalizeClose, String> {
+    let version = report
+        .revisions
+        .last()
+        .expect("shared gates require a committed report");
+    let receipt = SearchReceipt {
+        schema_version: Default::default(),
+        thread_id: session.thread_id.clone(),
+        run_id: session.run_id.clone(),
+        plan_revision: request.plan_revision,
+        disposition: request.disposition,
+        reason: request.reason.clone(),
+        goal_finding_uuids,
+        report_document_uuid: report.document_uuid.to_string(),
+        report_revision: i64::try_from(version.revision)
+            .map_err(|_| "report revision exceeds the receipt range".to_string())?,
+        report_sha256: version.markdown_sha256.clone(),
+    };
+    session.disposition = Some(request.disposition);
+    session.reason = request.reason.clone();
+    session.status = SearchStatus::Terminal;
+    session.plan_revision = request.plan_revision;
+    Ok(FinalizeClose {
+        search_state: serde_json::to_string(&session).map_err(|error| error.to_string())?,
+        receipt: serde_json::to_string(&receipt).map_err(|error| error.to_string())?,
+    })
+}
+
+fn parse_finalize_args(args: &Map<String, Value>) -> Result<FinalizeSearchRequest, String> {
+    serde_json::from_value::<FinalizeArgs>(Value::Object(args.clone()))
+        .map(|parsed| parsed.request)
+        .map_err(|error| format!("Invalid finalize_search arguments: {error}"))
+}
+
+fn reported_latest_revisions(registry: &ArtifactRegistry, report: &Artifact) -> HashSet<String> {
+    let latest = report
+        .revisions
+        .last()
+        .expect("shared gates require a committed report");
+    latest
+        .draft
+        .links
+        .iter()
+        .filter_map(|link| {
+            let artifact = registry.artifacts.get(&link.document_uuid.to_string())?;
+            (link.revision == Some(artifact.revision())).then(|| link.document_uuid.to_string())
+        })
+        .collect()
+}
+
+fn check_goal_met(
+    objectives: &[SearchObjective],
+    goals: &[String],
+    reported: &HashSet<String>,
+) -> Result<(), String> {
+    let mut reasons = Vec::new();
+    if objectives.is_empty() {
+        reasons.push("OPPLAN has no objectives".to_string());
+    }
+    if goals.is_empty() {
+        reasons.push("no qualifying verified High/Critical finding".to_string());
+    } else {
+        let mut missing: Vec<String> = goals
+            .iter()
+            .filter(|uuid| !reported.contains(*uuid))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            missing.sort();
+            reasons.push(format!(
+                "assessment report does not pin latest revision of qualifying finding(s): {}",
+                missing.join(", ")
+            ));
         }
-        other => Err(format!(
-            "finalize_search disposition '{}' is not yet available",
-            disposition_name(other)
-        )),
+    }
+    if objectives
+        .iter()
+        .any(|objective| objective.status == ObjectiveStatus::Blocked)
+    {
+        reasons.push("OPPLAN still has blocked objective(s)".to_string());
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Goal requires verified High/Critical and completed mandatory coverage; unresolved work is not success ({})",
+            reasons.join("; ")
+        ))
     }
 }
 
-pub(crate) fn finalize_search_tool() -> ToolRef {
+fn close_landed_disposition(
+    request: &FinalizeSearchRequest,
+    session: SearchSession,
+    registry: ArtifactRegistry,
+    events: SearchEvents,
+    report: Artifact,
+    objectives: Vec<SearchObjective>,
+    goal_finding_uuids: Vec<String>,
+) -> Result<FinalizeClose, String> {
+    match request.disposition {
+        Disposition::SearchExhausted => {
+            check_search_exhausted_candidates(&registry, !events.is_empty())?;
+            close_search(session, request, &report, goal_finding_uuids)
+        }
+        Disposition::BudgetExhausted => {
+            if session
+                .max_dispatches
+                .is_none_or(|limit| (events.len() as u64) < limit.get())
+            {
+                return Err("Runtime dispatch budget has not been exhausted".into());
+            }
+            close_search(session, request, &report, goal_finding_uuids)
+        }
+        Disposition::Blocked => {
+            if !objectives
+                .iter()
+                .any(|objective| objective.status == ObjectiveStatus::Blocked)
+            {
+                return Err("A blocked exit requires an actual blocked OPPLAN objective".into());
+            }
+            close_search(session, request, &report, goal_finding_uuids)
+        }
+        Disposition::GoalMet => {
+            let reported = reported_latest_revisions(&registry, &report);
+            check_goal_met(&objectives, &goal_finding_uuids, &reported)?;
+            close_search(session, request, &report, goal_finding_uuids)
+        }
+        Disposition::OperatorStopped => {
+            Err("Operator stop is a runtime control, not an agent-declared disposition".into())
+        }
+    }
+}
+
+#[cfg(test)]
+fn apply_finalize_search(
+    state: &Value,
+    args: &Map<String, Value>,
+) -> Result<FinalizeClose, String> {
+    let request = parse_finalize_args(args)?;
+    let (session, registry, events, report, objectives) = shared_finalize_gates(state, &request)?;
+    if request.disposition == Disposition::SearchExhausted {
+        check_search_exhausted_candidates(&registry, !events.is_empty())?;
+        reject_unattested_verified_candidates(&registry)?;
+    }
+    close_landed_disposition(
+        &request,
+        session,
+        registry,
+        events,
+        report,
+        objectives,
+        Vec::new(),
+    )
+}
+
+fn scope_digest(context: Option<&Value>) -> Option<String> {
+    context
+        .and_then(|context| {
+            context
+                .pointer("/configurable/research_scope_digest")
+                .or_else(|| context.get("research_scope_digest"))
+        })
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+async fn run_finalize_search(
+    state: &Value,
+    args: &Map<String, Value>,
+    backend: &BackendRef,
+    runtime: &ToolRuntime,
+) -> Result<FinalizeClose, String> {
+    let mut cx = BackendCx::new(state, runtime.store(), runtime.ctx.context().cloned());
+    finalize_search_with_proof(state, args, backend, &mut cx, runtime.ctx.context()).await
+}
+
+async fn finalize_search_with_proof(
+    state: &Value,
+    args: &Map<String, Value>,
+    backend: &BackendRef,
+    cx: &mut BackendCx,
+    context: Option<&Value>,
+) -> Result<FinalizeClose, String> {
+    let request = parse_finalize_args(args)?;
+    let (session, registry, events, report, objectives) = shared_finalize_gates(state, &request)?;
+    let scope = scope_digest(context);
+    let goal_finding_uuids =
+        qualifying_findings(&registry, backend, cx, &session.run_id, scope.as_deref()).await?;
+    if request.disposition == Disposition::SearchExhausted {
+        check_search_exhausted_candidates(&registry, !events.is_empty())?;
+        require_attested_verified_candidates(
+            &registry,
+            backend,
+            cx,
+            &session.run_id,
+            scope.as_deref(),
+        )
+        .await?;
+    }
+    close_landed_disposition(
+        &request,
+        session,
+        registry,
+        events,
+        report,
+        objectives,
+        goal_finding_uuids,
+    )
+}
+
+fn finalize_update(closed: FinalizeClose, id: &str) -> Result<ToolOutput, Fail> {
+    Ok(ToolOutput::Command(Command::new(
+        vec![
+            (
+                "search_state".into(),
+                CVal::json(json!(closed.search_state)),
+            ),
+            ("search_receipt".into(), CVal::json(json!(closed.receipt))),
+            (
+                "messages".into(),
+                CVal::json(json!([
+                    quantum_agent_harness::agents::messages::tool_message(
+                        json!(closed.receipt),
+                        id,
+                        None,
+                        "success",
+                    )
+                ])),
+            ),
+        ],
+        Vec::new(),
+    )))
+}
+
+pub(crate) fn finalize_search_tool(backend: BackendRef) -> ToolRef {
     tool_fn(
         "finalize_search",
         DESCRIPTION,
@@ -285,22 +620,28 @@ pub(crate) fn finalize_search_tool() -> ToolRef {
                 }
             }
         }),
-        |args, runtime| async move {
-            if !session_open(&runtime.state, runtime.ctx.context()) {
-                return Ok(tool_error(
-                    "finalize_search unavailable outside an eligible search session",
-                    &runtime.tool_call_id,
-                ));
+        move |args, runtime| {
+            let backend = backend.clone();
+            async move {
+                if !session_open(&runtime.state, runtime.ctx.context()) {
+                    return Ok(tool_error(
+                        "finalize_search unavailable outside an eligible search session",
+                        &runtime.tool_call_id,
+                    ));
+                }
+                match run_finalize_search(&runtime.state, &args, &backend, &runtime).await {
+                    Ok(closed) => finalize_update(closed, &runtime.tool_call_id),
+                    Err(error) => Ok(tool_error(error, &runtime.tool_call_id)),
+                }
             }
-            let message = match apply_finalize_search(&runtime.state, &args) {
-                Ok(()) => RECEIPT_UNAVAILABLE.to_owned(),
-                Err(error) => error,
-            };
-            Ok::<_, Fail>(tool_error(message, &runtime.tool_call_id))
         },
     )
     .into_ref()
 }
+
+#[cfg(test)]
+#[path = "attestation.rs"]
+mod attestation;
 
 #[cfg(test)]
 mod tests {
@@ -309,8 +650,10 @@ mod tests {
 
     use super::*;
     use crate::artifact::{
-        ActorContext, ArtifactDraft, CommitRequest, DraftUpdate, commit, create, update_draft,
+        ActorContext, ArtifactDraft, ArtifactLink, ArtifactRelation, CommitRequest, DraftUpdate,
+        commit, create, update_draft,
     };
+    use crate::search::SearchReceipt;
 
     fn actor() -> ActorContext {
         ActorContext {
@@ -383,11 +726,11 @@ mod tests {
         create_and_commit(registry, draft(kind, title, slug, metadata), key)
     }
 
-    fn request(disposition: &str) -> Map<String, Value> {
+    fn request(disposition: &str, report: Uuid) -> Map<String, Value> {
         json!({
             "request": {
                 "disposition": disposition,
-                "report_document_uuid": "00000000-0000-4000-8000-000000000099",
+                "report_document_uuid": report,
                 "plan_revision": 0,
                 "reason": "The reviewed alternative was refuted"
             }
@@ -397,19 +740,48 @@ mod tests {
         .unwrap()
     }
 
+    fn with_report(registry: ArtifactRegistry) -> (ArtifactRegistry, Uuid, Artifact) {
+        let (registry, uuid) = create_and_commit(
+            registry,
+            ArtifactDraft {
+                kind: ArtifactKind::AssessmentReport,
+                title: "Assessment".into(),
+                slug: "security-assessment-report".into(),
+                body: "No verified goal; alternate path refuted.".into(),
+                severity: None,
+                metadata: IndexMap::new(),
+                links: vec![],
+            },
+            "report",
+        );
+        let report = registry.artifacts.get(&uuid.to_string()).unwrap().clone();
+        (registry, uuid, report)
+    }
+
+    fn closable_registry(registry: ArtifactRegistry) -> (ArtifactRegistry, Uuid) {
+        let (mut registry, uuid, _) = with_report(registry);
+        registry.materialized = true;
+        (registry, uuid)
+    }
+
     fn state_json(registry: &ArtifactRegistry, events: bool) -> Value {
-        let session = SearchSession::new(
+        let mut session = SearchSession::new(
             "search-exhausted-thread".into(),
             "run-1".into(),
             "2026-12-15T00:00:00Z".into(),
         );
+        if events {
+            session.reviewed_task_ids = vec!["run-1:experiment".into()];
+        }
         json!({
             "search_state": serde_json::to_string(&session).unwrap(),
             "search_task_events": if events {
-                json!({"run-1:experiment": "OBJ-01"})
+                json!({"run-1:experiment": "OBJ-01", "other:task": "OBJ-99"})
             } else {
-                json!({})
+                json!({"other:task": "OBJ-99"})
             },
+            "plan_revision": 0,
+            "objectives": [],
             "artifact_registry": serde_json::to_string(registry).unwrap(),
         })
     }
@@ -440,9 +812,13 @@ mod tests {
             check_search_exhausted_candidates(&registry, false).unwrap_err(),
             MISSING_PREREQUISITES
         );
+        let (registry, report) = closable_registry(registry);
         assert_eq!(
-            apply_finalize_search(&state_json(&registry, false), &request("search_exhausted"))
-                .unwrap_err(),
+            apply_finalize_search(
+                &state_json(&registry, false),
+                &request("search_exhausted", report)
+            )
+            .unwrap_err(),
             MISSING_PREREQUISITES
         );
     }
@@ -507,9 +883,12 @@ mod tests {
                 suffix()
             )
         );
-        let tool_error =
-            apply_finalize_search(&state_json(&registry, true), &request("search_exhausted"))
-                .unwrap_err();
+        let (registry, report) = closable_registry(registry);
+        let tool_error = apply_finalize_search(
+            &state_json(&registry, true),
+            &request("search_exhausted", report),
+        )
+        .unwrap_err();
         assert_eq!(tool_error, error);
     }
 
@@ -609,9 +988,13 @@ mod tests {
         assert!(!error.contains(&ids[12].to_string()));
         assert!(error.contains("; 1 more: inspect_artifacts to list them"));
         assert!(error.ends_with(&suffix()[1..]));
+        let (registry, report) = closable_registry(registry);
         assert_eq!(
-            apply_finalize_search(&state_json(&registry, true), &request("search_exhausted"))
-                .unwrap_err(),
+            apply_finalize_search(
+                &state_json(&registry, true),
+                &request("search_exhausted", report)
+            )
+            .unwrap_err(),
             error
         );
     }
@@ -638,8 +1021,44 @@ mod tests {
         )
         .0;
         check_search_exhausted_candidates(&registry, true).expect("terminal statuses accepted");
-        apply_finalize_search(&state_json(&registry, true), &request("search_exhausted"))
-            .expect("search_exhausted candidate check passes");
+        let (registry, report_uuid, report) = {
+            let (registry, report) = closable_registry(registry);
+            let artifact = registry.artifacts.get(&report.to_string()).unwrap().clone();
+            (registry, report, artifact)
+        };
+        let closed = apply_finalize_search(
+            &state_json(&registry, true),
+            &request("search_exhausted", report_uuid),
+        )
+        .expect("search_exhausted close writes a receipt");
+        let receipt: SearchReceipt = serde_json::from_str(&closed.receipt).unwrap();
+        assert_eq!(receipt.disposition, Disposition::SearchExhausted);
+        assert_eq!(receipt.goal_finding_uuids, Vec::<String>::new());
+        assert_eq!(receipt.report_document_uuid, report_uuid.to_string());
+        assert_eq!(
+            receipt.report_sha256,
+            report.revisions.last().unwrap().markdown_sha256
+        );
+        let session: SearchSession = serde_json::from_str(&closed.search_state).unwrap();
+        assert_eq!(session.status, SearchStatus::Terminal);
+        assert_eq!(session.disposition, Some(Disposition::SearchExhausted));
+        assert_eq!(session.reason, "The reviewed alternative was refuted");
+        let mut padded = request("search_exhausted", report_uuid);
+        padded.get_mut("request").unwrap()["reason"] =
+            json!("  The reviewed alternative was refuted  ");
+        let padded_close = apply_finalize_search(&state_json(&registry, true), &padded)
+            .expect("trimmed reason is accepted");
+        let padded_receipt: SearchReceipt = serde_json::from_str(&padded_close.receipt).unwrap();
+        assert_eq!(
+            padded_receipt.reason,
+            "  The reviewed alternative was refuted  "
+        );
+        let padded_session: SearchSession =
+            serde_json::from_str(&padded_close.search_state).unwrap();
+        assert_eq!(
+            padded_session.reason,
+            "  The reviewed alternative was refuted  "
+        );
     }
 
     #[test]
@@ -662,34 +1081,124 @@ mod tests {
             "verified",
             Some("independently_verified"),
         );
+        check_search_exhausted_candidates(&registry, true)
+            .expect("independently_verified is a terminal status");
+        let (registry, report) = closable_registry(registry);
         assert_eq!(
-            check_search_exhausted_candidates(&registry, true).unwrap_err(),
+            apply_finalize_search(
+                &state_json(&registry, true),
+                &request("search_exhausted", report)
+            )
+            .unwrap_err(),
             independently_verified_requires_attestation(verified)
         );
     }
 
     #[test]
     fn other_dispositions_fail_closed() {
-        let (registry, _) = committed_status(
-            ArtifactRegistry::default(),
-            ArtifactKind::Hypothesis,
-            "Refuted path",
-            "refuted-path",
-            "refuted",
-            Some("refuted"),
+        let (registry, report) = exhausted_close_fixture();
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&registry, true),
+                &request("operator_stopped", report)
+            )
+            .unwrap_err(),
+            "Operator stop is a runtime control, not an agent-declared disposition"
         );
-        for disposition in [
-            "goal_met",
-            "budget_exhausted",
-            "blocked",
-            "operator_stopped",
-        ] {
-            assert_eq!(
-                apply_finalize_search(&state_json(&registry, true), &request(disposition))
-                    .unwrap_err(),
-                format!("finalize_search disposition '{disposition}' is not yet available")
-            );
-        }
+    }
+
+    #[test]
+    fn operator_stopped_runs_shared_gates_first() {
+        let (registry, report) = exhausted_close_fixture();
+        let mut stale = state_json(&registry, true);
+        stale["plan_revision"] = json!(1);
+        let mut session: SearchSession =
+            serde_json::from_str(stale["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_plan_revision = 1;
+        session.plan_revision = 1;
+        stale["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        let mut stale_args = request("operator_stopped", report);
+        stale_args.get_mut("request").unwrap()["plan_revision"] = json!(0);
+        assert_eq!(
+            apply_finalize_search(&stale, &stale_args).unwrap_err(),
+            "Review current OPPLAN before finalization"
+        );
+
+        let mut unreviewed = state_json(&registry, true);
+        let mut session: SearchSession =
+            serde_json::from_str(unreviewed["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_task_ids.clear();
+        unreviewed["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        assert_eq!(
+            apply_finalize_search(&unreviewed, &request("operator_stopped", report)).unwrap_err(),
+            "New specialist results require search review"
+        );
+
+        let mut empty_reason = request("operator_stopped", report);
+        empty_reason.get_mut("request").unwrap()["reason"] = json!("   ");
+        assert_eq!(
+            apply_finalize_search(&state_json(&registry, true), &empty_reason).unwrap_err(),
+            "An evidence-based stopping reason is required"
+        );
+
+        let mut unpublished = registry.clone();
+        unpublished.materialized = false;
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&unpublished, true),
+                &request("operator_stopped", report)
+            )
+            .unwrap_err(),
+            "Publish pending document writes before finalizing"
+        );
+    }
+
+    #[test]
+    fn goal_met_reports_python_failed_conditions() {
+        let (registry, report) = exhausted_close_fixture();
+        assert_eq!(
+            apply_finalize_search(&state_json(&registry, true), &request("goal_met", report))
+                .unwrap_err(),
+            "Goal requires verified High/Critical and completed mandatory coverage; unresolved work is not success (OPPLAN has no objectives; no qualifying verified High/Critical finding)"
+        );
+
+        let completed = with_objectives(
+            state_json(&registry, true),
+            json!([{"id": "OBJ-01", "status": "completed"}]),
+        );
+        assert_eq!(
+            apply_finalize_search(&completed, &request("goal_met", report)).unwrap_err(),
+            "Goal requires verified High/Critical and completed mandatory coverage; unresolved work is not success (no qualifying verified High/Critical finding)"
+        );
+
+        let blocked = with_objectives(
+            state_json(&registry, true),
+            json!([{"id": "OBJ-01", "status": "blocked"}]),
+        );
+        assert_eq!(
+            apply_finalize_search(&blocked, &request("goal_met", report)).unwrap_err(),
+            "Goal requires verified High/Critical and completed mandatory coverage; unresolved work is not success (no qualifying verified High/Critical finding; OPPLAN still has blocked objective(s))"
+        );
+    }
+
+    #[test]
+    fn goal_met_requires_latest_report_pins() {
+        let goals = vec!["finding-a".to_string(), "finding-b".to_string()];
+        let reported = HashSet::from(["finding-a".to_string()]);
+        let objectives = vec![SearchObjective {
+            id: "OBJ-01".into(),
+            status: ObjectiveStatus::Completed,
+            parent_id: None,
+            blocked_by: Vec::new(),
+            any_of: Vec::new(),
+            required_fact_ids: Vec::new(),
+        }];
+        assert_eq!(
+            check_goal_met(&objectives, &goals, &reported).unwrap_err(),
+            "Goal requires verified High/Critical and completed mandatory coverage; unresolved work is not success (assessment report does not pin latest revision of qualifying finding(s): finding-b)"
+        );
+        let reported = HashSet::from(["finding-a".to_string(), "finding-b".to_string()]);
+        check_goal_met(&objectives, &goals, &reported).expect("pinned qualifying findings close");
     }
 
     #[test]
@@ -719,5 +1228,496 @@ mod tests {
         )
         .0;
         check_search_exhausted_candidates(&registry, true).expect("findings are not candidates");
+    }
+
+    fn exhausted_close_fixture() -> (ArtifactRegistry, Uuid) {
+        let registry = committed_status(
+            ArtifactRegistry::default(),
+            ArtifactKind::Hypothesis,
+            "Refuted path",
+            "refuted-path",
+            "refuted",
+            Some("refuted"),
+        )
+        .0;
+        closable_registry(registry)
+    }
+
+    #[test]
+    fn stale_request_revision_fails_when_live_and_reviewed_match() {
+        let (registry, report) = exhausted_close_fixture();
+        let mut state = state_json(&registry, true);
+        state["plan_revision"] = json!(1);
+        let mut session: SearchSession =
+            serde_json::from_str(state["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_plan_revision = 1;
+        session.plan_revision = 1;
+        state["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        let mut args = request("search_exhausted", report);
+        args.get_mut("request").unwrap()["plan_revision"] = json!(0);
+        assert_eq!(
+            apply_finalize_search(&state, &args).unwrap_err(),
+            "Review current OPPLAN before finalization"
+        );
+    }
+
+    #[test]
+    fn shared_gates_fail_closed_before_candidate_checks() {
+        let (registry, report) = exhausted_close_fixture();
+        let mut unreviewed = state_json(&registry, true);
+        let mut session: SearchSession =
+            serde_json::from_str(unreviewed["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_task_ids.clear();
+        unreviewed["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        assert_eq!(
+            apply_finalize_search(&unreviewed, &request("search_exhausted", report)).unwrap_err(),
+            "New specialist results require search review"
+        );
+
+        let mut pending = state_json(&registry, true);
+        pending["objectives"] = json!([{"id":"OBJ-01","status":"pending"}]);
+        assert_eq!(
+            apply_finalize_search(&pending, &request("search_exhausted", report)).unwrap_err(),
+            "Reconcile all pending/active objectives before closing"
+        );
+
+        let mut blocked = state_json(&registry, true);
+        blocked["objectives"] = json!([{"id":"OBJ-01","status":"blocked"}]);
+        apply_finalize_search(&blocked, &request("search_exhausted", report))
+            .expect("blocked objectives stay allowed");
+
+        let mut empty_reason = request("search_exhausted", report);
+        empty_reason.get_mut("request").unwrap()["reason"] = json!("   ");
+        assert_eq!(
+            apply_finalize_search(&state_json(&registry, true), &empty_reason).unwrap_err(),
+            "An evidence-based stopping reason is required"
+        );
+
+        let mut unpublished = registry.clone();
+        unpublished.materialized = false;
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&unpublished, true),
+                &request("search_exhausted", report)
+            )
+            .unwrap_err(),
+            "Publish pending document writes before finalizing"
+        );
+    }
+
+    #[test]
+    fn report_gates_require_committed_pinned_assessment() {
+        let (registry, report_uuid) = exhausted_close_fixture();
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&registry, true),
+                &request("search_exhausted", Uuid::nil())
+            )
+            .unwrap_err(),
+            format!("Unknown document UUID: {}", Uuid::nil())
+        );
+
+        let hypothesis = registry
+            .artifacts
+            .values()
+            .find(|item| item.draft.kind == ArtifactKind::Hypothesis)
+            .unwrap()
+            .document_uuid;
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&registry, true),
+                &request("search_exhausted", hypothesis)
+            )
+            .unwrap_err(),
+            "Commit the single assessment report before finalizing"
+        );
+
+        let mut edited = registry.clone();
+        let mut draft = edited
+            .artifacts
+            .get(&report_uuid.to_string())
+            .unwrap()
+            .draft
+            .clone();
+        draft.body = "Edited after commit".into();
+        edited = update_draft(
+            &edited,
+            DraftUpdate {
+                document_uuid: report_uuid,
+                expected_draft_version: 1,
+                draft,
+            },
+            &actor(),
+        )
+        .unwrap();
+        edited.materialized = true;
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&edited, true),
+                &request("search_exhausted", report_uuid)
+            )
+            .unwrap_err(),
+            "Report has uncommitted draft edits"
+        );
+
+        let hypothesis_item = registry
+            .artifacts
+            .values()
+            .find(|item| item.draft.kind == ArtifactKind::Hypothesis)
+            .unwrap();
+        let (unpinned, unpinned_uuid) = create_and_commit(
+            {
+                let mut without_report = registry.clone();
+                without_report
+                    .artifacts
+                    .shift_remove(&report_uuid.to_string());
+                without_report
+            },
+            ArtifactDraft {
+                kind: ArtifactKind::AssessmentReport,
+                title: "Assessment".into(),
+                slug: "security-assessment-report".into(),
+                body: "Unpinned report link.".into(),
+                severity: None,
+                metadata: IndexMap::new(),
+                links: vec![ArtifactLink {
+                    relation: ArtifactRelation::Reports,
+                    document_uuid: hypothesis_item.document_uuid,
+                    revision: None,
+                    content_hash: None,
+                }],
+            },
+            "unpinned-report",
+        );
+        let mut unpinned = unpinned;
+        unpinned.materialized = true;
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&unpinned, true),
+                &request("search_exhausted", unpinned_uuid)
+            )
+            .unwrap_err(),
+            "Final report references must pin UUID, revision and hash"
+        );
+    }
+
+    fn with_max_dispatches(mut state: Value, limit: Option<u64>) -> Value {
+        let mut session: SearchSession =
+            serde_json::from_str(state["search_state"].as_str().unwrap()).unwrap();
+        session.max_dispatches = limit.and_then(std::num::NonZeroU64::new);
+        state["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        state
+    }
+
+    #[test]
+    fn budget_exhausted_writes_receipt_when_current_run_count_meets_limit() {
+        let (registry, report_uuid, report) = {
+            let (registry, report) = closable_registry(ArtifactRegistry::default());
+            let artifact = registry.artifacts.get(&report.to_string()).unwrap().clone();
+            (registry, report, artifact)
+        };
+        let state = with_max_dispatches(state_json(&registry, true), Some(1));
+        let closed = apply_finalize_search(&state, &request("budget_exhausted", report_uuid))
+            .expect("equal current-run count closes the search");
+        let receipt: SearchReceipt = serde_json::from_str(&closed.receipt).unwrap();
+        assert_eq!(receipt.disposition, Disposition::BudgetExhausted);
+        assert_eq!(receipt.goal_finding_uuids, Vec::<String>::new());
+        assert_eq!(receipt.reason, "The reviewed alternative was refuted");
+        assert_eq!(receipt.report_document_uuid, report_uuid.to_string());
+        assert_eq!(
+            receipt.report_sha256,
+            report.revisions.last().unwrap().markdown_sha256
+        );
+        let session: SearchSession = serde_json::from_str(&closed.search_state).unwrap();
+        assert_eq!(session.status, SearchStatus::Terminal);
+        assert_eq!(session.disposition, Some(Disposition::BudgetExhausted));
+    }
+
+    #[test]
+    fn budget_exhausted_fails_when_unset_or_below_limit() {
+        let (registry, report) = closable_registry(ArtifactRegistry::default());
+        assert_eq!(
+            apply_finalize_search(
+                &state_json(&registry, true),
+                &request("budget_exhausted", report)
+            )
+            .unwrap_err(),
+            "Runtime dispatch budget has not been exhausted"
+        );
+        assert_eq!(
+            apply_finalize_search(
+                &with_max_dispatches(state_json(&registry, true), Some(2)),
+                &request("budget_exhausted", report)
+            )
+            .unwrap_err(),
+            "Runtime dispatch budget has not been exhausted"
+        );
+        let mut other_run_only = with_max_dispatches(state_json(&registry, false), Some(1));
+        other_run_only["search_task_events"] = json!({"other:task": "OBJ-99"});
+        assert_eq!(
+            apply_finalize_search(&other_run_only, &request("budget_exhausted", report))
+                .unwrap_err(),
+            "Runtime dispatch budget has not been exhausted"
+        );
+    }
+
+    #[test]
+    fn budget_exhausted_allows_unresolved_hypothesis() {
+        let registry = committed_status(
+            ArtifactRegistry::default(),
+            ArtifactKind::Hypothesis,
+            "Open path",
+            "open-path",
+            "open",
+            None,
+        )
+        .0;
+        let (registry, report) = closable_registry(registry);
+        apply_finalize_search(
+            &with_max_dispatches(state_json(&registry, true), Some(1)),
+            &request("budget_exhausted", report),
+        )
+        .expect("unresolved candidate status does not block budget_exhausted");
+    }
+
+    #[test]
+    fn budget_exhausted_runs_shared_gates_first() {
+        let (registry, report) = closable_registry(ArtifactRegistry::default());
+        let mut stale = state_json(&registry, true);
+        stale["plan_revision"] = json!(1);
+        let mut session: SearchSession =
+            serde_json::from_str(stale["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_plan_revision = 1;
+        session.plan_revision = 1;
+        stale["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        let mut args = request("budget_exhausted", report);
+        args.get_mut("request").unwrap()["plan_revision"] = json!(0);
+        assert_eq!(
+            apply_finalize_search(&stale, &args).unwrap_err(),
+            "Review current OPPLAN before finalization"
+        );
+
+        let mut unreviewed = state_json(&registry, true);
+        let mut session: SearchSession =
+            serde_json::from_str(unreviewed["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_task_ids.clear();
+        unreviewed["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        assert_eq!(
+            apply_finalize_search(&unreviewed, &request("budget_exhausted", report)).unwrap_err(),
+            "New specialist results require search review"
+        );
+    }
+
+    fn blocked_close_fixture() -> (ArtifactRegistry, Uuid, Artifact) {
+        let (registry, report) = closable_registry(ArtifactRegistry::default());
+        let artifact = registry.artifacts.get(&report.to_string()).unwrap().clone();
+        (registry, report, artifact)
+    }
+
+    fn with_objectives(mut state: Value, objectives: Value) -> Value {
+        state["objectives"] = objectives;
+        state
+    }
+
+    #[test]
+    fn blocked_writes_receipt_when_an_objective_is_blocked() {
+        let (registry, report_uuid, report) = blocked_close_fixture();
+        let state = with_objectives(
+            state_json(&registry, true),
+            json!([
+                {"id": "OBJ-01", "status": "completed"},
+                {"id": "OBJ-02", "status": "blocked"}
+            ]),
+        );
+        let closed = apply_finalize_search(&state, &request("blocked", report_uuid))
+            .expect("a blocked OPPLAN objective closes the search");
+        let receipt: SearchReceipt = serde_json::from_str(&closed.receipt).unwrap();
+        assert_eq!(receipt.schema_version, Default::default());
+        assert_eq!(receipt.disposition, Disposition::Blocked);
+        assert_eq!(receipt.goal_finding_uuids, Vec::<String>::new());
+        assert_eq!(receipt.reason, "The reviewed alternative was refuted");
+        assert_eq!(receipt.report_document_uuid, report_uuid.to_string());
+        assert_eq!(
+            receipt.report_sha256,
+            report.revisions.last().unwrap().markdown_sha256
+        );
+        let session: SearchSession = serde_json::from_str(&closed.search_state).unwrap();
+        assert_eq!(session.status, SearchStatus::Terminal);
+        assert_eq!(session.disposition, Some(Disposition::Blocked));
+        let mut padded = request("blocked", report_uuid);
+        padded.get_mut("request").unwrap()["reason"] =
+            json!("  The reviewed alternative was refuted  ");
+        let padded_close =
+            apply_finalize_search(&state, &padded).expect("trimmed reason is accepted");
+        let padded_receipt: SearchReceipt = serde_json::from_str(&padded_close.receipt).unwrap();
+        assert_eq!(
+            padded_receipt.reason,
+            "  The reviewed alternative was refuted  "
+        );
+    }
+
+    #[test]
+    fn blocked_fails_without_a_blocked_objective() {
+        let (registry, report) = closable_registry(ArtifactRegistry::default());
+        for objectives in [
+            json!([]),
+            json!([{"id": "OBJ-01", "status": "completed"}]),
+            json!([{"id": "OBJ-01", "status": "cancelled"}]),
+            json!([
+                {"id": "OBJ-01", "status": "completed"},
+                {"id": "OBJ-02", "status": "cancelled"}
+            ]),
+        ] {
+            assert_eq!(
+                apply_finalize_search(
+                    &with_objectives(state_json(&registry, true), objectives),
+                    &request("blocked", report)
+                )
+                .unwrap_err(),
+                "A blocked exit requires an actual blocked OPPLAN objective"
+            );
+        }
+        let registry = committed_status(
+            ArtifactRegistry::default(),
+            ArtifactKind::Hypothesis,
+            "Blocked path",
+            "blocked-path",
+            "blocked-candidate",
+            Some("blocked"),
+        )
+        .0;
+        let (registry, report) = closable_registry(registry);
+        assert_eq!(
+            apply_finalize_search(
+                &with_objectives(
+                    state_json(&registry, true),
+                    json!([{"id": "OBJ-01", "status": "completed"}])
+                ),
+                &request("blocked", report)
+            )
+            .unwrap_err(),
+            "A blocked exit requires an actual blocked OPPLAN objective"
+        );
+    }
+
+    #[test]
+    fn blocked_pending_or_in_progress_fails_shared_gate_first() {
+        let (registry, report) = closable_registry(ArtifactRegistry::default());
+        for objectives in [
+            json!([{"id": "OBJ-01", "status": "pending"}]),
+            json!([{"id": "OBJ-01", "status": "in-progress"}]),
+            json!([
+                {"id": "OBJ-01", "status": "pending"},
+                {"id": "OBJ-02", "status": "blocked"}
+            ]),
+            json!([
+                {"id": "OBJ-01", "status": "in-progress"},
+                {"id": "OBJ-02", "status": "blocked"}
+            ]),
+        ] {
+            assert_eq!(
+                apply_finalize_search(
+                    &with_objectives(state_json(&registry, true), objectives),
+                    &request("blocked", report)
+                )
+                .unwrap_err(),
+                "Reconcile all pending/active objectives before closing"
+            );
+        }
+    }
+
+    #[test]
+    fn blocked_allows_unresolved_hypothesis() {
+        let registry = committed_status(
+            ArtifactRegistry::default(),
+            ArtifactKind::Hypothesis,
+            "Open path",
+            "open-path",
+            "open",
+            None,
+        )
+        .0;
+        let (registry, report) = closable_registry(registry);
+        apply_finalize_search(
+            &with_objectives(
+                state_json(&registry, true),
+                json!([{"id": "OBJ-01", "status": "blocked"}]),
+            ),
+            &request("blocked", report),
+        )
+        .expect("unresolved candidate status does not block a blocked close");
+    }
+
+    #[test]
+    fn blocked_runs_shared_gates_first() {
+        let (registry, report) = closable_registry(ArtifactRegistry::default());
+        let mut stale = with_objectives(
+            state_json(&registry, true),
+            json!([{"id": "OBJ-01", "status": "completed"}]),
+        );
+        stale["plan_revision"] = json!(1);
+        let mut session: SearchSession =
+            serde_json::from_str(stale["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_plan_revision = 1;
+        session.plan_revision = 1;
+        stale["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        let mut args = request("blocked", report);
+        args.get_mut("request").unwrap()["plan_revision"] = json!(0);
+        assert_eq!(
+            apply_finalize_search(&stale, &args).unwrap_err(),
+            "Review current OPPLAN before finalization"
+        );
+
+        let mut unreviewed = with_objectives(
+            state_json(&registry, true),
+            json!([{"id": "OBJ-01", "status": "blocked"}]),
+        );
+        let mut session: SearchSession =
+            serde_json::from_str(unreviewed["search_state"].as_str().unwrap()).unwrap();
+        session.reviewed_task_ids.clear();
+        unreviewed["search_state"] = json!(serde_json::to_string(&session).unwrap());
+        assert_eq!(
+            apply_finalize_search(&unreviewed, &request("blocked", report)).unwrap_err(),
+            "New specialist results require search review"
+        );
+
+        let mut empty_reason = request("blocked", report);
+        empty_reason.get_mut("request").unwrap()["reason"] = json!("   ");
+        assert_eq!(
+            apply_finalize_search(
+                &with_objectives(
+                    state_json(&registry, true),
+                    json!([{"id": "OBJ-01", "status": "blocked"}])
+                ),
+                &empty_reason
+            )
+            .unwrap_err(),
+            "An evidence-based stopping reason is required"
+        );
+
+        let mut unpublished = registry.clone();
+        unpublished.materialized = false;
+        assert_eq!(
+            apply_finalize_search(
+                &with_objectives(
+                    state_json(&unpublished, true),
+                    json!([{"id": "OBJ-01", "status": "blocked"}])
+                ),
+                &request("blocked", report)
+            )
+            .unwrap_err(),
+            "Publish pending document writes before finalizing"
+        );
+
+        let mut invalid = with_objectives(
+            state_json(&registry, true),
+            json!([{"id": "OBJ-01", "status": "blocked"}]),
+        );
+        invalid["objectives"] = json!("nope");
+        assert!(
+            apply_finalize_search(&invalid, &request("blocked", report))
+                .unwrap_err()
+                .starts_with("invalid objectives:")
+        );
     }
 }

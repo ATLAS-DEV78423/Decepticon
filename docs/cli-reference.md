@@ -107,6 +107,92 @@ This utility uses its own `workspace/` and `manifest.json` bundle. A plain
 workspace copy from `decepticon remove --preserve-workspace` is not such a
 bundle; use it as the input to `backup` first if you want a verified copy.
 
+### Offline Quantum checkpoint database recovery
+
+From a source checkout on Linux, build `quantum_checkpoint_backup` and name
+Postgres URIs yourself. Stop writers on the source database first. The
+command does not read a Compose project name or `$DECEPTICON_HOME`.
+`decepticon restore` is not a launcher command in this unit.
+
+```bash
+scripts/dev-rust.sh +1.100 build --locked --bin quantum_checkpoint_backup
+BIN="$(scripts/dev-rust.sh --print-target-dir)/debug/quantum_checkpoint_backup"
+"$BIN" backup "$SOURCE_URI" ./quantum-checkpoint-snapshot
+"$BIN" inspect ./quantum-checkpoint-snapshot
+"$BIN" validate "$SOURCE_URI" ./quantum-checkpoint-snapshot
+"$BIN" restore ./quantum-checkpoint-snapshot "$TARGET_URI"
+```
+
+The first store is the stopped Quantum database, typically
+`decepticon_quantum`. `backup` writes a new snapshot directory with
+`manifest.json` and a custom-format `decepticon_quantum.dump` of that one
+database. It refuses an existing destination and refuses a live writer when
+`pg_stat_activity` shows another client session.
+
+`inspect` checks the manifest and the stored dump digest. It prints no row
+values. `validate` recomputes a content digest of the stopped source tables
+and compares that digest with the manifest. Two `pg_dump -Fc` files of one
+unchanged database are not byte-equal, so `validate` does not compare dump
+file hashes.
+
+`restore` loads the dump into an empty database named by `TARGET_URI`. Create
+that database first. Restore refuses a target that already has tables, and
+refuses a target that has another client session. It never drops the source
+database and never runs `pg_restore --clean`. On success it prints the target
+database name and that session checkpoints were restored from the named
+snapshot. It also prints that LangGraph `langgraph_data`, WorkStore, leftover
+volumes, workspace files, and live runtime state were not restored.
+
+Rollback uses the same `restore` command. Snapshot the database you will
+replace, then restore an earlier snapshot into a new empty database. Point
+the stopped server at the rolled-back database. The replaced database stays
+until you delete it under a separate approval.
+
+`workspace_backup restore` copies workspace files. It does not restore
+Quantum checkpoints. `QUANTUM_AGENT_DEV_STATE` is a development JSON file for
+`quantum-agent dev`. It is not product restore of `decepticon_quantum`.
+
+### Offline Python checkpoint migration
+
+From a source checkout on Linux, build `python_checkpoint_migrate` and name
+the stopped source directory yourself. `SOURCE` is a stopped `.langgraph_api`
+directory, or a parent that contains those files. The command does not read a
+Compose project name or `$DECEPTICON_HOME`. Decode needs a Python that can
+import `langgraph.checkpoint.serde.jsonplus.JsonPlusSerializer`. Set
+`PYTHON_CHECKPOINT_MIGRATE_PYTHON` when that interpreter is not `python3`.
+
+```bash
+scripts/dev-rust.sh +1.100 build --locked --bin python_checkpoint_migrate
+BIN="$(scripts/dev-rust.sh --print-target-dir)/debug/python_checkpoint_migrate"
+"$BIN" inspect "$SOURCE"
+"$BIN" migrate "$SOURCE" "$TARGET_URI"
+```
+
+`inspect` refuses a missing checkpoint shard or a missing `.langgraph_ops.pckl`.
+It prints file names, byte sizes, and SHA-256. It prints no pickle values.
+
+`migrate` copies `SOURCE` to a private working directory, decodes that copy,
+and writes into an empty database named by `TARGET_URI`. Create that database
+first. It refuses a live source when a `.pckl.tmp` file is present, when a
+process still has the store as its working directory or bind mount, or when
+source hashes change during the copy. It refuses a target that already has
+tables, and refuses a target that has another client session. It never writes
+`SOURCE`, never drops `SOURCE`, and never runs `pg_restore --clean`.
+
+Completed idle threads with readable messages keep the original thread ID and
+checkpoint ID. Empty threads are written with the original thread ID. Pending,
+busy, error, and malformed threads are recorded as unsupported. A nonempty
+source key that the Quantum `decepticon` schema does not accept stays
+unsupported. Empty extra keys do not block migrated-readable. On success the
+command prints the target database name, the migrated-readable count, the
+unsupported count, that `SOURCE` was not modified, that default Compose was
+not switched, and that resume remains unsupported. It does not print message
+text, checkpoint values, or secrets such as `proxy_api_key`.
+
+This command does not resume a migrated thread by starting a run.
+`legacy_checkpoint_audit` still reports `migration_supported` false. Default
+Compose still starts Python LangGraph.
+
 ---
 
 ## Interactive Terminal UI
@@ -324,7 +410,7 @@ These can be set in your `.env` file (configure with `decepticon onboard`) or as
 | `DECEPTICON_AUTH_CHATGPT` | `false` | Set `true` to route OpenAI models via ChatGPT subscription OAuth (`auth/gpt-*`) |
 | `DECEPTICON_AUTH_GEMINI` | `false` | Set `true` to route Google models via Gemini Advanced OAuth (`gemini-sub/*`) |
 | `DECEPTICON_AUTH_COPILOT` | `false` | Set `true` for Microsoft Copilot Pro OAuth (`copilot/*`) |
-| `DECEPTICON_AUTH_GROK` | `false` | Set `true` for xAI SuperGrok OAuth (`grok-sub/*`) |
+| `DECEPTICON_AUTH_GROK` | `false` | Set `true` for Grok subscription OAuth via `grok login` (`grok-sub/*`) |
 | `DECEPTICON_AUTH_PERPLEXITY` | `false` | Set `true` for Perplexity Pro OAuth (`pplx-sub/*`) |
 | `OLLAMA_API_BASE` / `OLLAMA_MODEL` | unset | When set, registers `ollama_chat/<OLLAMA_MODEL>` and enables the `ollama_local` AuthMethod |
 

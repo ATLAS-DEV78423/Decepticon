@@ -24,7 +24,7 @@ func TestDesktopNativeAccountFileIsExplicitAndProviderScoped(t *testing.T) {
 	t.Setenv("CODEX_AUTH_VOLUME", "unselected")
 	t.Setenv("CLAUDE_CREDENTIALS_VOLUME", "unrelated")
 	applyDesktopAccountFile(selected, "credential-fallback")
-	if os.Getenv("CODEX_AUTH_VOLUME") != profile || os.Getenv("CLAUDE_CREDENTIALS_VOLUME") != "credential-fallback" {
+	if os.Getenv("CODEX_AUTH_VOLUME") != profile || os.Getenv("CLAUDE_CREDENTIALS_VOLUME") != "credential-fallback" || os.Getenv("GROK_AUTH_VOLUME") != "credential-fallback" {
 		t.Fatal("account source was mixed with an unrelated profile")
 	}
 	t.Setenv("DECEPTICON_DESKTOP_AUTH_FILE", "relative.json")
@@ -131,6 +131,7 @@ func TestDesktopSubscriptionRuntimeRoutesWithoutCopiedCredential(t *testing.T) {
 	}{
 		{"chatgpt", "auth/gpt-5.6-sol", "DECEPTICON_AUTH_CHATGPT: 'true'"},
 		{"claude_code", "auth/claude-sonnet-5-5", "DECEPTICON_AUTH_CLAUDE_CODE: 'true'"},
+		{"grok", "grok-sub/grok-4.3", "DECEPTICON_AUTH_GROK: 'true'"},
 	} {
 		t.Run(tc.provider, func(t *testing.T) {
 			t.Setenv("DECEPTICON_DESKTOP_PROVIDER", tc.provider)

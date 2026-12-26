@@ -129,6 +129,9 @@ def test_background_consumer_waits_for_native_generation(
     from decepticon_sandbox.kernel.daemon import DaemonSandbox
 
     sandbox = DaemonSandbox()
+    # Constructor normalization rewrites pytest tmp paths back to /workspace.
+    # Bind after construction so download_files may read the fixture log.
+    sandbox._workspace_path = manager._workspace_path
     session = manager.session
     sandbox._managers[session] = manager
     # Map the sandbox's virtual log path to the real host fixture workspace.
@@ -146,7 +149,12 @@ def test_background_consumer_waits_for_native_generation(
         job = sandbox.poll_completion(session)
         assert job is not None
     assert job.status == "done" and job.exit_code == 7
+    # pipe-pane appends to the log asynchronously, so it can trail native completion.
     log = sandbox.read_session_log_diff(session)
+    deadline = time.monotonic() + 5
+    while "[DCPTN:0:/printed]\n" not in log and time.monotonic() < deadline:
+        time.sleep(0.05)
+        log += sandbox.read_session_log_diff(session)
     assert "[DCPTN:0:/printed]\n" in log
 
 
