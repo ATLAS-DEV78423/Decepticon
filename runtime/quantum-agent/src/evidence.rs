@@ -446,7 +446,8 @@ fn collect_manifests(dir: &Path, found: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // file_type() does not follow symlinks, so the walk stays in the workspace.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             collect_manifests(&path, found);
         } else if path
             .file_name()
@@ -993,6 +994,9 @@ fn upsert_finding_link(
     let link = findings.entry(finding_id.to_owned()).or_insert_with(
         || json!({"finding_id": finding_id, "exchange_ids": [], "attachments": []}),
     );
+    if !link.is_object() {
+        return Err("evidence links are malformed".into());
+    }
     let mut existing: Vec<String> = link
         .get("exchange_ids")
         .and_then(Value::as_array)
@@ -1900,5 +1904,30 @@ mod tests {
                 .unwrap()
                 .contains("exchange not found")
         );
+    }
+
+    #[test]
+    fn attach_rejects_non_object_link_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        capture(temp.path(), json!({"exchange_id": "x-bad"}));
+        std::fs::create_dir_all(temp.path().join("findings")).unwrap();
+        std::fs::write(links_path(temp.path()), r#"{"findings":{"FIND-003":"x"}}"#).unwrap();
+        let result = parse(attach_finding_evidence(
+            temp.path(),
+            &json!({"finding_id": "FIND-003", "exchange_ids": "x-bad"}),
+        ));
+        assert_eq!(result["error"], "evidence links are malformed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_walk_skips_directory_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.cast.manifest.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("out")).unwrap();
+        let mut found = Vec::new();
+        collect_manifests(temp.path(), &mut found);
+        assert!(found.is_empty(), "{found:?}");
     }
 }
