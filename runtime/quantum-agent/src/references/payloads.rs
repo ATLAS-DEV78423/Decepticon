@@ -412,6 +412,28 @@ mod tests {
     }
 
     #[test]
+    fn load_racing_hydration_retries_instead_of_reinserting_stale_payloads() {
+        let root = cached_fixture();
+        let payload_file = root
+            .path()
+            .join(REPO_SLUG)
+            .join("Novel Class/Intruder/a.txt");
+        let _pause = crate::references::install_reference_read_pause(root.path());
+        let loader_root = root.path().to_path_buf();
+        let loader = std::thread::spawn(move || merged_payloads(Some(&loader_root)));
+        crate::references::wait_for_reference_read_pause();
+        fs::write(&payload_file, "payload-after\n").unwrap();
+        invalidate_cache_for_root(root.path());
+        crate::references::release_reference_read_pause();
+        let rows = loader.join().expect("racing payloads load");
+        assert!(rows.iter().any(|row| row.payload == "payload-after"));
+        assert!(!rows.iter().any(|row| row.payload == "payload-xyz"));
+        let cached = merged_payloads(Some(root.path()));
+        assert!(cached.iter().any(|row| row.payload == "payload-after"));
+        assert!(!cached.iter().any(|row| row.payload == "payload-xyz"));
+    }
+
+    #[test]
     fn python_recorded_search_and_class_counts_match() {
         let expected: Value =
             serde_json::from_str(include_str!("../../fixtures/payload_search_cases.json")).unwrap();
