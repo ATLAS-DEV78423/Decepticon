@@ -11,6 +11,7 @@ use quantum_agent_harness::prelude::{Fail, ToolRef, tool_fn};
 use quantum_agent_harness::quantum_agent_llm::tool::ToolRuntime;
 use regex::Regex;
 use serde_json::{Map, Value, json};
+use unicode_general_category::{GeneralCategory, get_general_category};
 use uuid::Uuid;
 
 const UNBOUND: &str = "no engagement workspace is bound to this tool call; the run state carries workspace_path and EngagementContextMiddleware binds it per call";
@@ -103,17 +104,56 @@ fn python_strip(value: &str) -> &str {
     value.trim_matches(python_isspace)
 }
 
-fn python_repr(value: &str) -> String {
-    if value.contains('\'') && !value.contains('"') {
-        format!("\"{value}\"")
-    } else if value.contains('\'') {
-        format!(
-            "'{escaped}'",
-            escaped = value.replace('\\', "\\\\").replace('\'', "\\'")
-        )
-    } else {
-        format!("'{value}'")
+fn python_isprintable(ch: char) -> bool {
+    if ch == ' ' {
+        return true;
     }
+    !matches!(
+        get_general_category(ch),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::Surrogate
+            | GeneralCategory::PrivateUse
+            | GeneralCategory::Unassigned
+            | GeneralCategory::SpaceSeparator
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
+}
+
+fn python_repr(value: &str) -> String {
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::new();
+    out.push(quote);
+    for ch in value.chars() {
+        if ch == '\\' || ch == quote {
+            out.push('\\');
+            out.push(ch);
+        } else if ch == '\t' {
+            out.push_str("\\t");
+        } else if ch == '\n' {
+            out.push_str("\\n");
+        } else if ch == '\r' {
+            out.push_str("\\r");
+        } else if !python_isprintable(ch) {
+            let code = ch as u32;
+            if code < 0x100 {
+                out.push_str(&format!("\\x{code:02x}"));
+            } else if code < 0x10000 {
+                out.push_str(&format!("\\u{code:04x}"));
+            } else {
+                out.push_str(&format!("\\U{code:08x}"));
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push(quote);
+    out
 }
 
 fn workspace_root(workspace: Option<&Path>) -> Result<&Path, String> {
@@ -865,6 +905,31 @@ mod tests {
             spaced["error"],
             "unknown noise profile: ' turbo' (valid: quiet, balanced, aggressive)"
         );
+        for (input, expected) in [
+            (
+                "foo\\bar",
+                "unknown noise profile: 'foo\\\\bar' (valid: quiet, balanced, aggressive)",
+            ),
+            (
+                "foo\nbar",
+                "unknown noise profile: 'foo\\nbar' (valid: quiet, balanced, aggressive)",
+            ),
+            (
+                "foo\tbar",
+                "unknown noise profile: 'foo\\tbar' (valid: quiet, balanced, aggressive)",
+            ),
+            (
+                "foo\rbar",
+                "unknown noise profile: 'foo\\rbar' (valid: quiet, balanced, aggressive)",
+            ),
+            (
+                "nul\0x",
+                "unknown noise profile: 'nul\\x00x' (valid: quiet, balanced, aggressive)",
+            ),
+        ] {
+            let bad = parse(&set_noise_profile(Some(workspace.path()), input));
+            assert_eq!(bad["error"], expected, "{input:?}");
+        }
     }
 
     #[test]
