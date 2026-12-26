@@ -741,6 +741,27 @@ mod tests {
     }
 
     #[test]
+    fn load_racing_hydration_never_returns_the_pre_update_poc_index() {
+        let root = trickest_only_fixture();
+        let markdown = root.path().join("trickest-cve/2024/CVE-2024-12345.md");
+        let _pause = crate::references::install_reference_read_pause(root.path());
+        let loader_root = root.path().to_path_buf();
+        let loader = std::thread::spawn(move || lookup_poc("CVE-2024-12345", Some(&loader_root)));
+        crate::references::wait_for_reference_read_pause();
+        fs::write(&markdown, "https://example.test/after\n").unwrap();
+        invalidate_cache_for_root(root.path());
+        crate::references::release_reference_read_pause();
+        let urls = loader.join().expect("racing poc lookup");
+        assert!(urls.iter().any(|url| url == "https://example.test/after"));
+        assert!(!urls.iter().any(|url| url == "https://example.test/one"));
+        assert!(!urls.iter().any(|url| url == "https://example.test/two"));
+        let cached = lookup_poc("CVE-2024-12345", Some(root.path()));
+        assert!(cached.iter().any(|url| url == "https://example.test/after"));
+        assert!(!cached.iter().any(|url| url == "https://example.test/one"));
+        assert!(!cached.iter().any(|url| url == "https://example.test/two"));
+    }
+
+    #[test]
     fn missing_poc_checkouts_return_empty_index_without_waiting() {
         let root = tempfile::tempdir().unwrap();
         let started = std::time::Instant::now();

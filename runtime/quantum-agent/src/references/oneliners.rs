@@ -331,6 +331,51 @@ mod tests {
         assert!(load_recipes(Some(root.path()), 4000).is_empty());
     }
 
+    #[test]
+    fn load_racing_hydration_retries_instead_of_reinserting_stale_recipes() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("book-of-secret-knowledge");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(
+            repo.join("README.md"),
+            "# Networking\n## tcpdump filter\nCapture DNS:\n```\ntcpdump -i eth0 port 53\n```\n",
+        )
+        .unwrap();
+        let _pause = crate::references::install_reference_read_pause(root.path());
+        let loader_root = root.path().to_path_buf();
+        let loader = std::thread::spawn(move || load_recipes(Some(&loader_root), 4000));
+        crate::references::wait_for_reference_read_pause();
+        std::fs::write(
+            repo.join("README.md"),
+            "# Networking\n## tcpdump filter\nCapture DNS:\n```\ntcpdump -i eth0 port 5353\n```\n",
+        )
+        .unwrap();
+        invalidate_cache_for_root(root.path());
+        crate::references::release_reference_read_pause();
+        let recipes = loader.join().expect("racing oneliners load");
+        assert!(
+            recipes
+                .iter()
+                .any(|recipe| recipe.command == "tcpdump -i eth0 port 5353")
+        );
+        assert!(
+            !recipes
+                .iter()
+                .any(|recipe| recipe.command == "tcpdump -i eth0 port 53")
+        );
+        let cached = load_recipes(Some(root.path()), 4000);
+        assert!(
+            cached
+                .iter()
+                .any(|recipe| recipe.command == "tcpdump -i eth0 port 5353")
+        );
+        assert!(
+            !cached
+                .iter()
+                .any(|recipe| recipe.command == "tcpdump -i eth0 port 53")
+        );
+    }
+
     #[tokio::test]
     async fn recon_graph_returns_a_quarantined_recipe_envelope() {
         let root = tempfile::tempdir().unwrap();
