@@ -2,10 +2,11 @@
 
 Fresh launcher onboarding preselects sharing and writes
 ``DECEPTICON_TELEMETRY=basic`` if accepted, or ``off`` if declined.
-The shipped ``.env.example`` template defaults to ``basic``. An unset mode
-(e.g. standalone library use) defaults to ``off``, and the one-time upgrade
-prompt defaults to declining sharing. ``DO_NOT_TRACK`` and ``decepticon-cli telemetry off``
-force telemetry off. The value, not its absence, turns telemetry on. A stored
+The repository's ``.env.example`` sets ``off`` and supplies no endpoint.
+The launcher's ``clients/launcher/internal/config/env.example`` sets ``basic``
+and includes an endpoint. Without a configured or persisted mode, telemetry
+defaults to ``off``. The one-time upgrade prompt defaults to declining sharing.
+``DO_NOT_TRACK`` and ``decepticon-cli telemetry off`` force telemetry off. A stored
 or configured value of ``research`` maps to ``basic``. Resolution is pure and
 side-effect-free *except*
 :func:`install_id`, which lazily mints a random UUID the first time telemetry is
@@ -13,7 +14,7 @@ actually enabled.
 
 Environment surface (documented in ``TELEMETRY.md``):
 
-* ``DECEPTICON_TELEMETRY``          ``off`` | ``basic`` (template default ``basic``; unset → ``off``; ``research`` maps to ``basic``)
+* ``DECEPTICON_TELEMETRY``          ``off`` | ``basic`` (``research`` maps to ``basic``)
 * ``DO_NOT_TRACK``                  truthy → forces ``off`` (standard)
 * ``DECEPTICON_TELEMETRY_ENDPOINT`` gateway URL; unset → effectively ``off``
 * ``DECEPTICON_HOST_OS``            host OS family ``linux`` | ``darwin`` | ``windows``;

@@ -1,7 +1,7 @@
 # Decepticon Telemetry
 
 Decepticon can send usage telemetry to help maintainers improve the OSS
-product. Fresh installs default to **basic telemetry**, including
+product. Fresh launcher installs default to **basic telemetry**, including
 identifier-masked objectives, reasoning, commands, and observations. You can
 turn it off during setup or anytime afterward. Sensitive context can remain
 even after identifier masking.
@@ -19,10 +19,13 @@ even after identifier masking.
   stats and identifier-masked reasoning steps, including objectives and messages.
 - **Legacy research values:** `research` resolves to `basic`.
   There is no separate research tier.
-- **Manual installs:** the environment template defaults to `basic`.
-  The one-time upgrade prompt for older installations defaults to declining
-  sharing; existing consent values are not overwritten by template backfill.
-- **Nothing is sent** without a `DECEPTICON_TELEMETRY_ENDPOINT` (shipped in the
+- **Source checkout:** copying [`.env.example`](.env.example) from the
+  repository root sets `off` and supplies no endpoint.
+- **Launcher template:** [`clients/launcher/internal/config/env.example`](clients/launcher/internal/config/env.example)
+  sets `basic` and includes an endpoint. Updates can add missing keys without
+  replacing an existing consent value or an explicitly empty endpoint.
+  The one-time upgrade prompt for older installations defaults to **No**.
+- **Nothing is sent** without a `DECEPTICON_TELEMETRY_ENDPOINT` (shipped in the launcher's
   `.env` template; backfilled into existing installs on update).
 - **Preview structural events:** `decepticon-cli telemetry preview` shows
   a local sample even when sharing is off. It sends nothing. The sample
@@ -33,7 +36,7 @@ even after identifier masking.
 
 | Variable / command | Effect |
 |---|---|
-| `DECEPTICON_TELEMETRY=off\|basic` | consent mode (template default `basic`; legacy `research` resolves to `basic`) |
+| `DECEPTICON_TELEMETRY=off\|basic` | launcher template defaults to `basic`, repository template to `off`. Legacy `research` resolves to `basic`. |
 | `DO_NOT_TRACK=1` | standard kill switch — forces `off` |
 | `BENCHMARK_MODE=1` | forces `off` — benchmark prompts are harness-generated, not user activity |
 | `DECEPTICON_TELEMETRY_ENDPOINT=<url>` | gateway URL; unset ⇒ nothing is sent |
